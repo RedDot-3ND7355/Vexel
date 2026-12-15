@@ -4,6 +4,7 @@
 
 mod chapters;
 mod home;
+mod session;
 mod settings;
 mod studio;
 mod tools;
@@ -120,6 +121,14 @@ pub struct VexelApp {
     audio_devices: Vec<(String, String)>,
     /// When "Clear history" was first clicked (a second click within 4 s confirms).
     confirm_clear: f64,
+    /// Files handed over by later launches (one window).
+    instance_rx: std::sync::mpsc::Receiver<String>,
+    /// What we've asked Windows to keep awake: 0 nothing, 1 system, 2 display.
+    awake: u8,
+    window_rect: Option<library::WindowState>,
+    window_max: bool,
+    /// Next file in the folder and when its countdown started.
+    up_next: Option<(String, f64)>,
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -189,6 +198,11 @@ impl VexelApp {
             settings_page: settings::Page::default(),
             audio_devices: Vec::new(),
             confirm_clear: -10.0,
+            instance_rx: crate::instance::listen(cc.egui_ctx.clone()),
+            awake: 0,
+            window_rect: None,
+            window_max: false,
+            up_next: None,
         };
         if let Some(m) = &app.mpv {
             settings::apply(m, None, &app.lib.settings);
@@ -238,11 +252,17 @@ impl VexelApp {
         if let Some(pos) = resume {
             opts.push(format!("start={pos:.3}"));
         }
+        // mpv pauses at the end of a file (keep-open) and re-pauses if told otherwise while
+        // still there, so the next file (Up next, or from the library) starts playing this way.
+        if self.s.paused && (self.s.eof || self.s.idle) {
+            opts.push("pause=no".into());
+        }
         // loadfile <url> <flags> <index> <per-file options>
         let result = m.command(&["loadfile", path, "replace", "-1", &opts.join(",")]).or_else(|_| m.command(&["loadfile", path]));
         match result {
             Ok(()) => {
                 self.settings_open = false;
+                self.up_next = None;
                 self.pending_sub_file = prefs.sub_file.clone().filter(|f| std::path::Path::new(f).exists());
                 self.prefs = prefs;
                 self.prefs_for = path.to_string();
@@ -455,10 +475,16 @@ impl VexelApp {
             self.lib.volume = Some(self.s.volume);
             self.lib.muted = self.s.mute;
         }
-        // "When a video ends: back to library" (a repeat or A-B loop never ends).
-        if self.s.eof && !was_eof && self.lib.settings.home_at_end && !self.s.loop_file && self.s.ab_b.is_none() && self.has_media() {
-            self.go_home();
+        // A file ended (a repeat or A-B loop never does): up next, or back to the library.
+        if self.s.eof && !was_eof && !self.s.loop_file && self.s.ab_b.is_none() && self.has_media() {
+            self.file_ended();
         }
+    }
+
+    /// Open animation for a panel: 0 → 1 over a fifth of a second, eased out.
+    fn pop(&self, name: &'static str, open: bool) -> f32 {
+        let t = self.ctx.animate_bool_with_time(Id::unique(("vexel_pop", name)), open, 0.2);
+        1.0 - (1.0 - t).powi(3)
     }
 
     fn has_media(&self) -> bool {
@@ -517,6 +543,7 @@ impl VexelApp {
             on(Modifiers::SHIFT, Key::ArrowLeft, |a, _| a.seek_by(-60.0));
             on(Modifiers::SHIFT, Key::ArrowRight, |a, _| a.seek_by(60.0));
             on(Modifiers::SHIFT, Key::S, |a, _| a.screenshot(false));
+            on(Modifiers::SHIFT, Key::N, |a, _| a.play_sibling(-1));
             on(Modifiers::SHIFT, Key::G, |a, _| a.nudge_delay(false, -0.1));
             on(Modifiers::SHIFT, Key::H, |a, _| a.nudge_delay(false, 0.1));
             on(none, Key::Space, |a, _| a.toggle_pause());
@@ -536,7 +563,9 @@ impl VexelApp {
             on(none, Key::F, |a, c| a.toggle_fullscreen(c));
             on(none, Key::Enter, |a, c| a.toggle_fullscreen(c));
             on(none, Key::Escape, |a, c| {
-                if a.chapters_open || a.studio_open || a.tools_open {
+                if a.up_next.is_some() {
+                    a.up_next = None;
+                } else if a.chapters_open || a.studio_open || a.tools_open {
                     a.close_panels();
                 } else {
                     c.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -560,6 +589,7 @@ impl VexelApp {
                 a.tools_open = open;
             });
             on(none, Key::S, |a, _| a.screenshot(true));
+            on(none, Key::N, |a, _| a.play_sibling(1));
             on(none, Key::A, |a, _| a.ab_loop());
             on(none, Key::R, |a, _| a.toggle_repeat());
             on(none, Key::OpenBracket, |a, _| a.step_speed(-1));
@@ -595,6 +625,7 @@ impl VexelApp {
             }
         }
         self.pump_events();
+        self.session_tick(&ctx);
         self.thumbs.poll(&ctx);
         self.previews.poll(&ctx);
         // Seek previews follow whatever video is open (local files only: no double streaming).
@@ -722,6 +753,7 @@ impl VexelApp {
         }
         self.settings_page(&ctx, screen);
         if !self.settings_open {
+            self.up_next_card(&ctx, bottom_rect, now);
             self.resume_chip(&ctx, bottom_rect, now);
             self.tools_overlays(&ctx, screen, bottom_rect, now);
         }
@@ -1341,6 +1373,9 @@ impl eframe::App for VexelApp {
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         self.leave_current_with(true);
+        if let Some(w) = self.window_state() {
+            self.lib.window = Some(w);
+        }
         self.lib.save();
         if let (Some(r), Some(gl)) = (self.renderer.take(), gl) {
             r.destroy(gl);

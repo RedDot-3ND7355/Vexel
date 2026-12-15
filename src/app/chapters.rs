@@ -59,6 +59,7 @@ impl VexelApp {
     }
 
     pub(super) fn chapters_panel(&mut self, ctx: &egui::Context, bar: Rect, vis: f32) {
+        let pop = self.pop("chapters", self.chapters_open);
         if !self.chapters_open {
             return;
         }
@@ -74,9 +75,9 @@ impl VexelApp {
         let resp = egui::Area::new(Id::unique("vexel_chapters"))
             .order(Order::Foreground)
             .pivot(Align2::RIGHT_BOTTOM)
-            .fixed_pos(pos2(bar.right(), bar.top() - 12.0))
+            .fixed_pos(pos2(bar.right(), bar.top() - 12.0 + (1.0 - pop) * 14.0))
             .show(ctx, |ui| {
-                ui.set_opacity(vis.max(0.6));
+                ui.set_opacity(vis.max(0.6) * pop);
                 Frame::new()
                     .fill(GLASS)
                     .stroke(Stroke::new(1.0, GLASS_EDGE))

@@ -168,6 +168,71 @@ pub struct Library {
     pub pitch_correction: bool,
     #[serde(default)]
     pub settings: Settings,
+    /// Window placement when Vexel last closed (logical points).
+    #[serde(default)]
+    pub window: Option<WindowState>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub maximized: bool,
+}
+
+/// "Episode 2" before "Episode 10": compares digit runs as numbers, the rest case-insensitively.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (na, nb) = (take(&mut a), take(&mut b));
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| na.len().cmp(&nb.len()));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let ord = x.to_lowercase().cmp(y.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+/// The media files before and after `path` in its folder, in natural order.
+pub fn siblings(path: &str) -> (Option<String>, Option<String>) {
+    let p = Path::new(path);
+    let (Some(dir), Some(me)) = (p.parent(), p.file_name().map(|n| n.to_string_lossy().into_owned())) else { return (None, None) };
+    let Ok(rd) = std::fs::read_dir(dir) else { return (None, None) };
+    let media = |n: &str| {
+        let ext = Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        VIDEO_EXTS.contains(&ext.as_str()) || AUDIO_EXTS.contains(&ext.as_str())
+    };
+    let mut names: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| media(n)).collect();
+    names.sort_by(|a, b| natural_cmp(a, b));
+    let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(&me)) else { return (None, None) };
+    let at = |j: usize| names.get(j).map(|n| dir.join(n).to_string_lossy().into_owned());
+    (i.checked_sub(1).and_then(at), at(i + 1))
 }
 
 /// Everything on the Settings page.
@@ -204,6 +269,10 @@ pub struct Settings {
     pub subs_on: bool,
     /// Load "Movie.srt" next to "Movie.mkv" automatically.
     pub sub_files: bool,
+    /// Files opened from Explorer go to the running Vexel instead of a new window.
+    pub one_window: bool,
+    /// When a file ends, count down and play the next one in its folder.
+    pub autoplay_next: bool,
 }
 
 impl Default for Settings {
@@ -228,6 +297,8 @@ impl Default for Settings {
             slang: String::new(),
             subs_on: true,
             sub_files: true,
+            one_window: true,
+            autoplay_next: true,
         }
     }
 }
@@ -238,7 +309,7 @@ fn yes() -> bool {
 
 impl Default for Library {
     fn default() -> Self {
-        Library { entries: Vec::new(), folders: Vec::new(), volume: None, muted: false, sub_style: SubStyle::default(), audio_fx: AudioFx::default(), pitch_correction: true, settings: Settings::default() }
+        Library { entries: Vec::new(), folders: Vec::new(), volume: None, muted: false, sub_style: SubStyle::default(), audio_fx: AudioFx::default(), pitch_correction: true, settings: Settings::default(), window: None }
     }
 }
 
@@ -619,6 +690,25 @@ fn grab(m: &Mpv, media: &str, scratch: &Path, out: &Path) -> (Option<egui::Color
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["Ep 10.mkv", "ep 2.mkv", "Ep 1.mkv", "Bonus.mkv", "Ep 02b.mkv"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["Bonus.mkv", "Ep 1.mkv", "ep 2.mkv", "Ep 02b.mkv", "Ep 10.mkv"]);
+        let dir = std::env::temp_dir().join(format!("vexel-sib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["S01E01.mkv", "S01E02.mkv", "S01E10.mkv", "notes.txt", "S01E02.srt"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let mid = dir.join("S01E02.mkv").to_string_lossy().into_owned();
+        let (prev, next) = siblings(&mid);
+        assert!(prev.unwrap().ends_with("S01E01.mkv"));
+        assert!(next.unwrap().ends_with("S01E10.mkv"));
+        let last = dir.join("S01E10.mkv").to_string_lossy().into_owned();
+        assert_eq!(siblings(&last).1, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn titles_and_progress() {

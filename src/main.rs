@@ -5,6 +5,7 @@
 mod app;
 mod icon_art;
 mod icons;
+mod instance;
 mod library;
 mod mpv;
 mod preview;
@@ -23,13 +24,26 @@ fn main() -> eframe::Result {
     let mpv_opts: Vec<(String, String)> = std::env::args()
         .filter_map(|a| a.strip_prefix("--mpv-").and_then(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())))
         .collect();
+    let lib = library::Library::load();
+    // One window: a running Vexel plays the file instead (test runs with --mpv- options always get their own).
+    if lib.settings.one_window && mpv_opts.is_empty() && instance::send_to_running(file.as_deref()) {
+        return Ok(());
+    }
     let icon = egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Vexel")
+        .with_app_id("vexel")
+        .with_inner_size([1280.0, 720.0])
+        .with_min_inner_size([520.0, 300.0]);
+    // Back where it was last time (if that spot is still on a connected screen).
+    if let Some(w) = lib.window {
+        viewport = viewport.with_inner_size([w.w.max(520.0), w.h.max(300.0)]).with_maximized(w.maximized);
+        if on_screen(w.x, w.y, w.w) {
+            viewport = viewport.with_position([w.x, w.y]);
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Vexel")
-            .with_app_id("vexel")
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([520.0, 300.0])
+        viewport: viewport
             .with_decorations(false)
             .with_drag_and_drop(true)
             .with_icon(icon),
@@ -40,5 +54,20 @@ fn main() -> eframe::Result {
         stencil_buffer: 0,
         ..Default::default()
     };
+    drop(lib);
     eframe::run_native("Vexel", options, Box::new(move |cc| Ok(Box::new(app::VexelApp::new(cc, file, mpv_opts)))))
+}
+
+/// True when a window at (x, y) with width w would still have its title bar on the desktop.
+fn on_screen(x: f32, y: f32, w: f32) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SAFETY: plain metric queries (virtual screen = all monitors).
+    let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)) };
+    let (vx, vy, vw, vh) = (vx as f32, vy as f32, vw as f32, vh as f32);
+    // Points vs pixels differ with display scaling; requiring a generous chunk of the
+    // title bar inside the virtual screen is enough to catch an unplugged monitor.
+    x + w.min(300.0) > vx + 40.0 && x < vx + vw - 120.0 && y >= vy - 10.0 && y < vy + vh - 60.0
 }

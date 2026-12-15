@@ -160,6 +160,7 @@ impl VexelApp {
     }
 
     pub(super) fn settings_page(&mut self, ctx: &egui::Context, screen: Rect) {
+        let pop = self.pop("settings", self.settings_open);
         if !self.settings_open {
             return;
         }
@@ -168,14 +169,15 @@ impl VexelApp {
         // Dim everything below; a click outside the card closes it.
         egui::Area::new(Id::unique("vexel_settings_dim")).order(Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(160));
+            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha((160.0 * pop) as u8));
             close |= resp.clicked();
         });
         let top = screen.top() + 66.0;
         let size = vec2((screen.width() - 48.0).min(900.0), (screen.bottom() - top - 20.0).min(640.0)).max(vec2(320.0, 240.0));
-        let card = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, top + ((screen.bottom() - top - 20.0 - size.y) / 2.0).max(0.0)), size);
+        let card = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, top + ((screen.bottom() - top - 20.0 - size.y) / 2.0).max(0.0) + (1.0 - pop) * 18.0), size);
         let logo = self.logo(ctx);
         egui::Area::new(Id::unique("vexel_settings")).order(Order::Foreground).fixed_pos(card.min).show(ctx, |ui| {
+            ui.set_opacity(pop);
             let p = ui.painter().clone();
             p.rect_filled(card.translate(vec2(0.0, 10.0)).expand(4.0), CornerRadius::same(24), Color32::from_black_alpha(90));
             p.rect_filled(card, CornerRadius::same(20), Color32::from_rgb(11, 13, 22));
@@ -262,7 +264,8 @@ impl VexelApp {
         section(ui, "PLAYBACK");
         toggle(ui, "Resume where you left off", "Pick up at the same spot next time you open a file", &mut st.resume);
         toggle(ui, "Full screen when a video starts", "Jump straight to full screen whenever you open something", &mut st.fullscreen_on_play);
-        if let Some(i) = chips_row(ui, "When a video ends", "", &["Stay on last frame", "Back to library"], st.home_at_end as usize) {
+        toggle(ui, "Play the next file automatically", "When an episode ends, count down and play the next one in its folder", &mut st.autoplay_next);
+        if let Some(i) = chips_row(ui, "When a video ends", "When there's nothing up next", &["Stay on last frame", "Back to library"], st.home_at_end as usize) {
             st.home_at_end = i == 1;
         }
         let steps = [5.0, 10.0, 15.0, 30.0];
@@ -275,6 +278,7 @@ impl VexelApp {
             st.hide_after = hides[i];
         }
         toggle(ui, "Show time remaining", "−0:42 instead of the total length (or click the time)", &mut st.show_remaining);
+        toggle(ui, "Open files in this window", "Opening a file from Explorer while Vexel runs plays it here, not in a new window", &mut st.one_window);
         toggle(ui, "Timeline previews", "Thumbnails when you hover the timeline (a little CPU in the background)", &mut st.previews);
     }
 
@@ -439,7 +443,7 @@ impl VexelApp {
             ("SPEED & LOOPS", vec![("[  ]", "Slower / faster"), ("=", "Normal speed"), ("Hold on video", "Play at 2× while held"), ("Ctrl + wheel", "Change speed"), ("A", "A-B loop: start, end, clear"), ("R", "Repeat this file")]),
             ("SOUND & SUBTITLES", vec![("↑  ↓  /  wheel", "Volume"), ("M", "Mute"), ("V  /  B", "Next subtitle / audio track"), ("G  /  H", "Subtitle delay −/+ 100 ms"), ("Shift + G  /  H", "Audio delay −/+ 100 ms")]),
             ("SCREENS & PANELS", vec![("F  /  Enter", "Full screen (or double-click)"), ("Esc", "Close panel / leave full screen"), ("C", "Chapters"), ("T", "Subtitle & audio studio"), ("P", "Playback panel"), ("Ctrl + ,", "Settings")]),
-            ("FILES", vec![("O  /  Ctrl + O", "Open a file"), ("S  /  Shift + S", "Screenshot (without subtitles)"), ("Shift + wheel", "Seek (or scroll sideways)"), ("Backspace", "Back to the library"), ("Drop files", "Play them, or add subtitles")]),
+            ("FILES", vec![("O  /  Ctrl + O", "Open a file"), ("S  /  Shift + S", "Screenshot (without subtitles)"), ("Shift + wheel", "Seek (or scroll sideways)"), ("N  /  Shift + N", "Next / previous file in the folder"), ("Backspace", "Back to the library"), ("Drop files", "Play them, or add subtitles")]),
         ];
         for (title, keys) in groups {
             section(ui, title);

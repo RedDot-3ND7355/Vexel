@@ -296,6 +296,7 @@ impl VexelApp {
     }
 
     pub(super) fn tools_panel(&mut self, ctx: &egui::Context, bar: Rect, vis: f32) {
+        let pop = self.pop("tools", self.tools_open);
         if !self.tools_open {
             return;
         }
@@ -308,9 +309,9 @@ impl VexelApp {
             .order(Order::Foreground)
             .pivot(Align2::RIGHT_BOTTOM)
             // Under the speed button, but never past the left edge of the controls.
-            .fixed_pos(pos2((bar.right() - 150.0).max(bar.left() + 404.0), bar.top() - 12.0))
+            .fixed_pos(pos2((bar.right() - 150.0).max(bar.left() + 404.0), bar.top() - 12.0 + (1.0 - pop) * 14.0))
             .show(ctx, |ui| {
-                ui.set_opacity(vis.max(0.6));
+                ui.set_opacity(vis.max(0.6) * pop);
                 Frame::new().fill(GLASS).stroke(Stroke::new(1.0, GLASS_EDGE)).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(12)).show(ui, |ui| {
                     ui.set_width(380.0);
                     ui.horizontal(|ui| {
