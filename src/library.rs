@@ -68,8 +68,212 @@ pub fn clean_title(title: &str) -> String {
     }
 }
 
+/// File name without extension; for a stream, the site it comes from.
 pub fn file_name(path: &str) -> String {
+    if is_url(path) {
+        return url_host(path);
+    }
     Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
+// ───────────────────────────── Streams ─────────────────────────────
+
+/// A network stream (`https://`, `rtmp://`, `ytdl://`, …) rather than a local file.
+pub fn is_url(s: &str) -> bool {
+    match s.trim().split_once("://") {
+        Some((scheme, rest)) => {
+            !rest.is_empty()
+                && scheme.len() >= 2
+                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && !scheme.eq_ignore_ascii_case("file")
+        }
+        None => false,
+    }
+}
+
+/// Cleans up a pasted link: trims spaces / quotes / <>, and adds `https://` to `www.…`.
+pub fn normalize_url(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches(|c: char| c == '"' || c == '\'' || c == '<' || c == '>').trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    if is_url(t) {
+        Some(t.to_string())
+    } else if t.len() > 4 && t[..4].eq_ignore_ascii_case("www.") {
+        Some(format!("https://{t}"))
+    } else {
+        None
+    }
+}
+
+/// "eng-2.vtt" from "https://cdn.example.com/subs/eng-2.vtt?token=…".
+pub fn url_file_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+    if last.contains("://") || last.is_empty() { url_host(url) } else { percent_decode(last) }
+}
+
+/// "www.youtube.com" from "https://www.youtube.com/watch?v=…".
+pub fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    if host.is_empty() { url.to_string() } else { host.to_string() }
+}
+
+/// A web page (YouTube, Twitch, …) that needs yt-dlp, as opposed to a direct media link.
+pub fn needs_ytdl(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else { return false };
+    if scheme.eq_ignore_ascii_case("ytdl") {
+        return true;
+    }
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false; // rtmp, rtsp, srt, … are streams mpv opens directly
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let Some((_, after_host)) = path.split_once('/') else { return true };
+    let ext = after_host.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
+    !ext.is_some_and(|e| direct_exts().any(|d| d == e))
+}
+
+/// File extensions of links mpv plays itself (no yt-dlp needed).
+pub fn direct_exts() -> impl Iterator<Item = &'static str> {
+    VIDEO_EXTS.iter().chain(AUDIO_EXTS).copied().chain(["m3u8", "m3u", "mpd"])
+}
+
+/// How to fetch a stream a browser handed us. Hosts often refuse requests that don't
+/// look like they came from their own page, so we send the same headers the page did.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct StreamInfo {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub referer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_agent: String,
+    /// The page's title (e.g. "Episode 5 – Some Show").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Subtitle files the page's player offers (sites serve them beside the video).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subs: Vec<SubTrack>,
+}
+
+/// One subtitle file of a stream.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SubTrack {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Language code ("en"), if known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lang: String,
+    /// The one the page was showing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+}
+
+impl SubTrack {
+    /// `lang|title|default|url`, as the extension writes it (the URL last: it may hold `|`).
+    fn parse(v: &str) -> Option<SubTrack> {
+        let mut p = v.splitn(4, '|');
+        let (lang, title, default, url) = (p.next()?, p.next()?, p.next()?, p.next()?.trim());
+        let scheme = url.split_once("://")?.0.to_ascii_lowercase();
+        (scheme == "http" || scheme == "https").then(|| SubTrack {
+            url: url.to_string(),
+            title: title.chars().take(100).collect::<String>().trim().to_string(),
+            lang: lang.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(16).collect(),
+            default: default == "1",
+        })
+    }
+
+    /// Whether it's in one of mpv's `slang` languages ("eng,en"), by code or name.
+    pub fn matches(&self, slang: &str, names: &[&str]) -> bool {
+        let lang = self.lang.to_ascii_lowercase();
+        let lang = lang.split('-').next().unwrap_or("");
+        let title = self.title.to_ascii_lowercase();
+        (!lang.is_empty() && slang.split(',').any(|c| c.trim().eq_ignore_ascii_case(lang)))
+            || names.iter().any(|n| !n.is_empty() && title.starts_with(&n.to_ascii_lowercase()))
+    }
+}
+
+/// Which of a stream's subtitles to show: the preferred language, else what the page
+/// showed, else nothing (the others are still there to pick).
+pub fn pick_sub(subs: &[SubTrack], slang: &str, names: &[&str]) -> Option<usize> {
+    let preferred = (!slang.is_empty()).then(|| subs.iter().position(|s| s.matches(slang, names))).flatten();
+    preferred.or_else(|| subs.iter().position(|s| s.default))
+}
+
+
+impl StreamInfo {
+    pub fn is_empty(&self) -> bool {
+        *self == StreamInfo::default()
+    }
+}
+
+/// `vexel://play?url=…&referer=…&origin=…&ua=…&title=…&start=…` (from the browser extension).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VexelLink {
+    pub url: String,
+    pub info: StreamInfo,
+    /// Where the browser was in the video, in seconds.
+    pub start: Option<f64>,
+}
+
+pub fn is_vexel_link(s: &str) -> bool {
+    s.trim().get(..6).is_some_and(|p| p.eq_ignore_ascii_case("vexel:"))
+}
+
+/// Reads a `vexel://` link. Only network streams are accepted, never local files or
+/// mpv's special protocols, since any web page can try to open one of these links.
+pub fn parse_vexel_link(s: &str) -> Option<VexelLink> {
+    let s = s.trim();
+    if !is_vexel_link(s) {
+        return None;
+    }
+    let (action, query) = s[6..].trim_start_matches('/').split_once('?')?;
+    if !action.trim_end_matches('/').eq_ignore_ascii_case("play") {
+        return None;
+    }
+    let mut link = VexelLink { url: String::new(), info: StreamInfo::default(), start: None };
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        // Header values must stay on one line; nothing here needs to be long.
+        let v: String = percent_decode(v).chars().filter(|c| !c.is_control()).take(8192).collect();
+        let short = || v.chars().take(1024).collect::<String>();
+        match k {
+            "url" => link.url = v.trim().to_string(),
+            "referer" => link.info.referer = short(),
+            "origin" => link.info.origin = short(),
+            "ua" => link.info.user_agent = short(),
+            "title" => link.info.title = short().trim().to_string(),
+            "start" => link.start = v.parse::<f64>().ok().filter(|t| t.is_finite() && *t > 0.0),
+            "sub" if link.info.subs.len() < 30 => link.info.subs.extend(SubTrack::parse(&v)),
+            _ => {}
+        }
+    }
+    let scheme = link.url.split_once("://")?.0.to_ascii_lowercase();
+    let allowed = ["http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "srt"].contains(&scheme.as_str());
+    (allowed && is_url(&link.url)).then_some(link)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).and_then(|&c| hex(c)), b.get(i + 2).and_then(|&c| hex(c)))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ───────────────────────────── History ─────────────────────────────
@@ -86,6 +290,9 @@ pub struct Entry {
     /// Track / delay choices made for this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefs: Option<TrackPrefs>,
+    /// Headers a stream from the browser needs, so it plays again from the library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamInfo>,
 }
 
 /// Per-file choices, re-applied when the file is opened again.
@@ -365,6 +572,17 @@ impl Library {
         }
     }
 
+    pub fn set_stream(&mut self, path: &str, info: &StreamInfo) {
+        let k = key(path);
+        if let Some(e) = self.entries.iter_mut().find(|e| key(&e.path) == k) {
+            e.stream = (!info.is_empty()).then(|| info.clone());
+        }
+    }
+
+    pub fn stream(&self, path: &str) -> Option<StreamInfo> {
+        self.get(path).and_then(|e| e.stream.clone())
+    }
+
     pub fn prefs(&self, path: &str) -> TrackPrefs {
         self.get(path).and_then(|e| e.prefs.clone()).unwrap_or_default()
     }
@@ -540,17 +758,34 @@ impl Thumbs {
         let use_resume = resume && !matches!(self.textures.get(&resume_id), Some(Thumb::Missing));
         if !use_resume && !self.textures.contains_key(&base) {
             self.textures.insert(base.clone(), Thumb::Loading);
-            match thumb_path(path, false) {
-                Some(file) if file.exists() => self.push(Job::Load { id: base.clone(), file }, true),
-                Some(out) => self.push(Job::Make { id: base.clone(), media: path.to_string(), out }, false),
-                None => {
-                    self.textures.insert(base.clone(), Thumb::Missing);
+            // Never decode a stream in the background (it would download it again):
+            // use the last frame we saw while it played, if any.
+            if is_url(path) {
+                match thumb_path(path, true).filter(|p| p.exists()) {
+                    Some(file) => self.push(Job::Load { id: base.clone(), file }, true),
+                    None => {
+                        self.textures.insert(base.clone(), Thumb::Missing);
+                    }
                 }
+            } else {
+                self.local_thumb(path, &base);
             }
         }
         match self.textures.get(if use_resume { &resume_id } else { &base }) {
             Some(Thumb::Ready(t)) => Some(t),
             _ => None,
+        }
+    }
+
+    /// Queues loading (or making) the thumbnail of a local file.
+    fn local_thumb(&mut self, path: &str, base: &str) {
+        let id = base.to_string();
+        match thumb_path(path, false) {
+            Some(file) if file.exists() => self.push(Job::Load { id, file }, true),
+            Some(out) => self.push(Job::Make { id, media: path.to_string(), out }, false),
+            None => {
+                self.textures.insert(id, Thumb::Missing);
+            }
         }
     }
 
@@ -690,6 +925,72 @@ fn grab(m: &Mpv, media: &str, scratch: &Path, out: &Path) -> (Option<egui::Color
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links() {
+        assert!(is_url("https://www.youtube.com/watch?v=abc"));
+        assert!(is_url("rtmp://live.example.com/app/key"));
+        assert!(is_url("ytdl://abc"));
+        assert!(!is_url(r"C:\Videos\a.mkv"));
+        assert!(!is_url("file:///C:/a.mkv"));
+        assert!(!is_url("https://"));
+        assert_eq!(normalize_url("  \"https://a.tv/x.mp4\" ").as_deref(), Some("https://a.tv/x.mp4"));
+        assert_eq!(normalize_url("www.twitch.tv/somechannel").as_deref(), Some("https://www.twitch.tv/somechannel"));
+        assert_eq!(normalize_url("hello world"), None);
+        assert_eq!(normalize_url(r"C:\a.mkv"), None);
+        assert_eq!(url_host("https://user@www.youtube.com/watch?v=1"), "www.youtube.com");
+        assert_eq!(file_name("https://cdn.example.com/movies/clip.mp4"), "cdn.example.com");
+        assert_eq!(file_name(r"C:\Videos\Ep 1.mkv"), "Ep 1");
+    }
+
+    #[test]
+    fn vexel_links() {
+        let l = parse_vexel_link("vexel://play?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Fmaster.m3u8%3Ftoken%3Da%2Bb&referer=https%3A%2F%2Fplayer.example.net%2Fe%2F1&origin=https%3A%2F%2Fplayer.example.net&ua=Mozilla%2F5.0&title=Episode%205%20%E2%80%93%20Show&start=123.5").unwrap();
+        assert_eq!(l.url, "https://cdn.example.com/hls/master.m3u8?token=a+b");
+        assert_eq!(l.info.referer, "https://player.example.net/e/1");
+        assert_eq!(l.info.origin, "https://player.example.net");
+        assert_eq!(l.info.user_agent, "Mozilla/5.0");
+        assert_eq!(l.info.title, "Episode 5 – Show");
+        assert_eq!(l.start, Some(123.5));
+        // Windows may hand it over with a slash after "play".
+        assert!(parse_vexel_link("VEXEL://play/?url=https://a.tv/x.mp4").is_some());
+        // Only network streams; no local files or mpv's special protocols.
+        assert!(parse_vexel_link("vexel://play?url=file%3A%2F%2F%2FC%3A%2Fa.mkv").is_none());
+        assert!(parse_vexel_link("vexel://play?url=C%3A%5Ca.mkv").is_none());
+        assert!(parse_vexel_link("vexel://play?url=lavfi%3A%2F%2Fsine").is_none());
+        assert!(parse_vexel_link("vexel://delete?url=https://a.tv/x.mp4").is_none());
+        // No header injection through line breaks.
+        let l = parse_vexel_link("vexel://play?url=https://a.tv/x.mp4&referer=https://a.tv/%0D%0AEvil:%201").unwrap();
+        assert_eq!(l.info.referer, "https://a.tv/Evil: 1");
+        assert!(!needs_ytdl(&l.url));
+    }
+
+    #[test]
+    fn stream_subtitles() {
+        let l = parse_vexel_link("vexel://play?url=https://a.tv/m.m3u8&sub=en%7CEnglish%7C1%7Chttps%3A%2F%2Fs.tv%2Feng-2.vtt&sub=%7CPortugu%C3%AAs%7C0%7Chttps%3A%2F%2Fs.tv%2Fpor.vtt%3Fa%7Cb&sub=en%7Cbad%7C0%7Cfile%3A%2F%2F%2FC%3A%2Fx.vtt").unwrap();
+        assert_eq!(l.info.subs.len(), 2, "file:// subtitles are refused");
+        assert_eq!(l.info.subs[0], SubTrack { url: "https://s.tv/eng-2.vtt".into(), title: "English".into(), lang: "en".into(), default: true });
+        assert_eq!(l.info.subs[1].url, "https://s.tv/por.vtt?a|b");
+        assert_eq!(l.info.subs[1].title, "Português");
+        // Preferred language wins (by code or by name), else what the page showed.
+        let s = &l.info.subs;
+        assert_eq!(pick_sub(s, "por,pt", &["Português"]), Some(1));
+        assert_eq!(pick_sub(s, "eng,en", &["English"]), Some(0));
+        assert_eq!(pick_sub(s, "jpn,ja", &["Japanese"]), Some(0));
+        assert_eq!(pick_sub(s, "", &[]), Some(0));
+    }
+
+    #[test]
+    fn which_links_need_ytdl() {
+        assert!(needs_ytdl("https://www.youtube.com/watch?v=abc"));
+        assert!(needs_ytdl("https://youtu.be/abc"));
+        assert!(needs_ytdl("https://www.twitch.tv/somechannel"));
+        assert!(needs_ytdl("https://example.com"));
+        assert!(!needs_ytdl("https://cdn.example.com/a/clip.MP4?token=1"));
+        assert!(!needs_ytdl("https://example.com/live/master.m3u8"));
+        assert!(!needs_ytdl("https://example.com/dash/stream.mpd#t=10"));
+        assert!(!needs_ytdl("rtsp://camera.local/stream"));
+    }
 
     #[test]
     fn natural_order() {

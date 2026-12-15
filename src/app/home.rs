@@ -105,6 +105,10 @@ impl VexelApp {
                     self.add_folder();
                 }
                 ui.add_space(8.0);
+                if pill(ui, Icon::Globe, "Open link", false).clicked() {
+                    self.open_url_dialog();
+                }
+                ui.add_space(8.0);
                 if pill(ui, Icon::Open, "Open media", true).clicked() {
                     self.open_dialog();
                 }
@@ -262,7 +266,7 @@ impl VexelApp {
         }
         match action {
             Some((path, CardAction::Open)) => {
-                if std::path::Path::new(&path).exists() {
+                if library::is_url(&path) || std::path::Path::new(&path).exists() {
                     self.open(&path);
                 } else {
                     self.toast("That file isn't there anymore (moved or deleted?)");

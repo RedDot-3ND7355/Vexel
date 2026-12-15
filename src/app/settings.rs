@@ -443,7 +443,7 @@ impl VexelApp {
             ("SPEED & LOOPS", vec![("[  ]", "Slower / faster"), ("=", "Normal speed"), ("Hold on video", "Play at 2× while held"), ("Ctrl + wheel", "Change speed"), ("A", "A-B loop: start, end, clear"), ("R", "Repeat this file")]),
             ("SOUND & SUBTITLES", vec![("↑  ↓  /  wheel", "Volume"), ("M", "Mute"), ("V  /  B", "Next subtitle / audio track"), ("G  /  H", "Subtitle delay −/+ 100 ms"), ("Shift + G  /  H", "Audio delay −/+ 100 ms")]),
             ("SCREENS & PANELS", vec![("F  /  Enter", "Full screen (or double-click)"), ("Esc", "Close panel / leave full screen"), ("C", "Chapters"), ("T", "Subtitle & audio studio"), ("P", "Playback panel"), ("Ctrl + ,", "Settings")]),
-            ("FILES", vec![("O  /  Ctrl + O", "Open a file"), ("S  /  Shift + S", "Screenshot (without subtitles)"), ("Shift + wheel", "Seek (or scroll sideways)"), ("N  /  Shift + N", "Next / previous file in the folder"), ("Backspace", "Back to the library"), ("Drop files", "Play them, or add subtitles")]),
+            ("FILES", vec![("O  /  Ctrl + O", "Open a file"), ("Ctrl + U", "Open a stream link"), ("Ctrl + V", "Play a copied link"), ("S  /  Shift + S", "Screenshot (without subtitles)"), ("Shift + wheel", "Seek (or scroll sideways)"), ("N  /  Shift + N", "Next / previous file in the folder"), ("Backspace", "Back to the library"), ("Drop files", "Play them, or add subtitles")]),
         ];
         for (title, keys) in groups {
             section(ui, title);

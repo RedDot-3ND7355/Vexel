@@ -128,6 +128,19 @@ impl Track {
     /// ("English", "SRT · Forced") style labels.
     pub fn labels(&self) -> (String, String) {
         let lang = lang_name(&self.lang).map(str::to_string).or_else(|| (!self.lang.is_empty()).then(|| self.lang.clone()));
+        // Subtitles that came with a stream: the site's name for the track up front ("English
+        // [CC]"), its file below ("eng-2.vtt") to tell same-language tracks apart.
+        if self.external && crate::library::is_url(&self.file) && !self.title.is_empty() {
+            let mut sub = vec![crate::library::url_file_name(&self.file)];
+            if let Some(l) = lang.filter(|l| !self.title.to_lowercase().contains(&l.to_lowercase())) {
+                sub.push(l);
+            }
+            if !self.codec.is_empty() {
+                sub.push(codec_name(&self.codec));
+            }
+            sub.retain(|s| !s.is_empty());
+            return (self.title.clone(), sub.join("  ·  "));
+        }
         // External files: mpv's title is often just a fragment of the name ("srt").
         let primary = if self.external && !self.file.is_empty() {
             std::path::Path::new(&self.file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
@@ -625,6 +638,11 @@ mod tests {
         assert_eq!(t.labels().0, "Movie.en.srt");
         let t = Track { id: 4, kind: "sub".into(), ..Default::default() };
         assert_eq!(t.labels().0, "Track 4");
+        // From a stream: the site's name big, the file small.
+        let t = Track { id: 5, kind: "sub".into(), title: "English [CC]".into(), lang: "en".into(), codec: "webvtt".into(), external: true, file: "https://cc.example.net/subs/eng%20full-2.vtt?t=9".into(), ..Default::default() };
+        assert_eq!(t.labels(), ("English [CC]".into(), "eng full-2.vtt  ·  WebVTT".into()));
+        let t = Track { id: 6, kind: "sub".into(), title: "Subtitles 2".into(), lang: "es".into(), codec: "webvtt".into(), external: true, file: "https://cc.example.net/a1b2.vtt".into(), ..Default::default() };
+        assert_eq!(t.labels().1, "a1b2.vtt  ·  Spanish  ·  WebVTT");
     }
 
     #[test]

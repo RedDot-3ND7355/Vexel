@@ -35,6 +35,7 @@ const RENDER_PARAM_API_TYPE: c_int = 1;
 const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const RENDER_PARAM_FLIP_Y: c_int = 4;
+const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 const RENDER_PARAM_SW_SIZE: c_int = 17;
 const RENDER_PARAM_SW_FORMAT: c_int = 18;
 const RENDER_PARAM_SW_STRIDE: c_int = 19;
@@ -203,6 +204,33 @@ fn dll_path() -> std::path::PathBuf {
     exe_dir.join("libmpv-2.dll")
 }
 
+/// yt-dlp next to vexel.exe, or on PATH (e.g. installed with `winget install yt-dlp`).
+pub fn find_ytdl() -> Option<std::path::PathBuf> {
+    let names = ["yt-dlp.exe", "yt-dlp_x86.exe"];
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()));
+    let path_dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    exe_dir.into_iter().chain(path_dirs).flat_map(|d| names.map(|n| d.join(n))).find(|p| p.is_file())
+}
+
+/// mpv's yt-dlp settings: where yt-dlp is, and which links skip it. Direct media links
+/// (.m3u8, .mp4, …) play straight away with the headers we set, instead of waiting for
+/// yt-dlp to start up and then refetch them without those headers.
+pub fn ytdl_script_opts(ytdl: Option<&std::path::Path>) -> String {
+    // Lua patterns matched against the link without its scheme: the extension ends the
+    // path. `[.]` rather than `%.`, as a leading % would read as mpv's %length% quoting.
+    let exclude: Vec<String> = crate::library::direct_exts().flat_map(|e| [format!("[.]{e}$"), format!("[.]{e}[?#]")]).collect();
+    let mut opts = vec![format!("ytdl_hook-exclude={}", quote(&exclude.join("|")))];
+    if let Some(p) = ytdl {
+        opts.push(format!("ytdl_hook-ytdl_path={}", quote(&p.display().to_string())));
+    }
+    opts.join(",")
+}
+
+/// mpv's `%length%value` quoting, for option values that may contain commas or `=`.
+pub fn quote(v: &str) -> String {
+    format!("%{}%{v}", v.len())
+}
+
 /// Options for the visible player.
 const PLAYER_OPTS: &[(&str, &str)] = &[
     ("vo", "libmpv"),
@@ -216,7 +244,8 @@ const PLAYER_OPTS: &[(&str, &str)] = &[
     ("input-vo-keyboard", "no"),
     ("osc", "no"),
     ("osd-level", "0"),
-    ("ytdl", "no"),
+    // Web pages (YouTube, Twitch, …) go through yt-dlp when it's installed.
+    ("ytdl", "yes"),
     ("volume-max", "150"),
     ("audio-client-name", "Vexel"),
     ("background-color", "#000000"),
@@ -236,7 +265,10 @@ enum Polled {
 impl Mpv {
     /// The visible player: wakes egui on events and reports [`OBSERVED`] properties.
     pub fn new(ctx: &egui::Context) -> Result<Mpv, String> {
-        Self::create(PLAYER_OPTS, Some(ctx), true)
+        let script_opts = ytdl_script_opts(find_ytdl().as_deref());
+        let mut opts = PLAYER_OPTS.to_vec();
+        opts.push(("script-opts", script_opts.as_str()));
+        Self::create(&opts, Some(ctx), true)
     }
 
     /// A hidden instance (e.g. the thumbnailer): no wakeups, no observed properties;
@@ -526,9 +558,14 @@ impl Renderer {
             }
             let mut fbo = OpenGlFbo { fbo: self.fbo.0.get() as c_int, w: size[0], h: size[1], internal_format: 0 };
             let mut flip: c_int = 0;
+            // By default mpv sleeps in render() until the frame's display time (up to
+            // video-timing-offset, 50 ms). We render on the UI thread, so that would stall
+            // every hover, animation and drag once per video frame.
+            let mut block: c_int = 0;
             let mut params = [
                 RenderParam { ty: RENDER_PARAM_OPENGL_FBO, data: &mut fbo as *mut _ as *mut c_void },
                 RenderParam { ty: RENDER_PARAM_FLIP_Y, data: &mut flip as *mut _ as *mut c_void },
+                RenderParam { ty: RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: &mut block as *mut _ as *mut c_void },
                 RenderParam { ty: RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
             ];
             (self.api.render_context_render)(self.rc, params.as_mut_ptr());

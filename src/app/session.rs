@@ -49,7 +49,7 @@ impl VexelApp {
         while let Ok(msg) = self.instance_rx.try_recv() {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
-            if !msg.is_empty() && std::path::Path::new(&msg).is_file() {
+            if !msg.is_empty() && (std::path::Path::new(&msg).is_file() || crate::library::is_url(&msg)) {
                 self.open(&msg);
             }
         }

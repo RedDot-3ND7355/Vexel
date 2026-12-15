@@ -15,6 +15,8 @@
 - **Seek previews**: thumbnail cards while you hover the timeline, plus chapter markers and a **Chapters** panel.
 - **Subtitle & audio studio**: pick tracks, load subtitle files (or just drop them on the video), fix sync, choose a style preset and size, plus night mode (quieter explosions, louder dialogue) and a stereo downmix.
 - **Playback tools**: speed from 0.25× to 4× with voice pitch correction, **hold on the video for 2×**, A-B loop, repeat, frame-by-frame stepping, and full-resolution **screenshots** (with or without subtitles).
+- **Streams**: paste a link anywhere (**Ctrl+V**) or press **Ctrl+U**. Direct links (MP4, HLS `.m3u8`, DASH `.mpd`, `rtmp://`, `rtsp://`, `srt://`) play as they are; YouTube, Twitch and 1,000+ other sites play through [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases/latest) when it's next to `vexel.exe` or installed (`winget install yt-dlp`).
+- **Browser extension** for Chrome / Edge / Brave: catches the video stream a page is playing and opens it in Vexel, carrying over the page's headers so protected hosts still serve it. See [extension/README.md](extension/README.md).
 - Keyboard-first, with mouse gestures (wheel for volume, Ctrl+wheel for speed, Shift+wheel to seek). Press **Ctrl+,** and open Shortcuts for the full list.
 
 ### Settings

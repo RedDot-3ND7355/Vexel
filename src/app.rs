@@ -6,6 +6,7 @@ mod chapters;
 mod home;
 mod session;
 mod settings;
+mod stream;
 mod studio;
 mod tools;
 
@@ -117,6 +118,16 @@ pub struct VexelApp {
     wheel_seek: f64,
     wheel_speed: f64,
     settings_open: bool,
+    /// "Open a stream" dialog.
+    url_open: bool,
+    url_text: String,
+    url_focus: bool,
+    /// yt-dlp is available (web pages like YouTube play).
+    ytdl: bool,
+    /// When we last changed the volume ourselves (egui time).
+    volume_set_at: f64,
+    /// Headers the playing stream needs (it came from the browser extension).
+    stream: Option<library::StreamInfo>,
     settings_page: settings::Page,
     audio_devices: Vec<(String, String)>,
     /// When "Clear history" was first clicked (a second click within 4 s confirms).
@@ -195,6 +206,12 @@ impl VexelApp {
             wheel_seek: 0.0,
             wheel_speed: 0.0,
             settings_open: false,
+            url_open: false,
+            url_text: String::new(),
+            url_focus: false,
+            ytdl: crate::mpv::find_ytdl().is_some(),
+            stream: None,
+            volume_set_at: -10.0,
             settings_page: settings::Page::default(),
             audio_devices: Vec::new(),
             confirm_clear: -10.0,
@@ -232,13 +249,33 @@ impl VexelApp {
             app.open_settings();
             app.settings_page = page;
         }
+        // Debug builds: `VEXEL_URL=<text>` opens the stream dialog with that text (for screenshots).
+        #[cfg(debug_assertions)]
+        if let Ok(text) = std::env::var("VEXEL_URL") {
+            app.open_url_dialog();
+            app.url_text = text;
+        }
         app
     }
 
-    /// Opens `path`, resuming where you left off last time.
+    /// Opens `path` (a file, a link, or a `vexel://` link from the browser extension),
+    /// resuming where you left off last time.
     fn open(&mut self, path: &str) {
+        if library::is_vexel_link(path) {
+            match library::parse_vexel_link(path) {
+                Some(link) => self.open_with(&link.url, Some(link.info), link.start),
+                None => self.toast("That Vexel link doesn't point to a video stream"),
+            }
+        } else {
+            self.open_with(path, None, None);
+        }
+    }
+
+    /// `info`: headers for a stream (else the ones remembered for it); `start`: where to begin.
+    fn open_with(&mut self, path: &str, info: Option<library::StreamInfo>, start: Option<f64>) {
         self.leave_current();
-        let resume = if self.lib.settings.resume { self.lib.resume_point(path) } else { None };
+        let info = info.or_else(|| self.lib.stream(path)).filter(|i| !i.is_empty() && library::is_url(path));
+        let resume = start.or_else(|| if self.lib.settings.resume { self.lib.resume_point(path) } else { None });
         let prefs = self.lib.prefs(path);
         let Some(m) = &self.mpv else { return };
         // Per-file options (reset by mpv when the file ends): resume point, remembered
@@ -251,6 +288,22 @@ impl VexelApp {
         ];
         if let Some(pos) = resume {
             opts.push(format!("start={pos:.3}"));
+        }
+        // A stream from the browser: ask for it the way the page did.
+        let q = crate::mpv::quote;
+        if let Some(i) = &info {
+            if !i.referer.is_empty() {
+                opts.push(format!("referrer={}", q(&i.referer)));
+            }
+            if !i.user_agent.is_empty() {
+                opts.push(format!("user-agent={}", q(&i.user_agent)));
+            }
+            if !i.origin.is_empty() && !i.origin.contains(',') {
+                opts.push(format!("http-header-fields={}", q(&format!("Origin: {}", i.origin))));
+            }
+            if !i.title.is_empty() {
+                opts.push(format!("force-media-title={}", q(&i.title)));
+            }
         }
         // mpv pauses at the end of a file (keep-open) and re-pauses if told otherwise while
         // still there, so the next file (Up next, or from the library) starts playing this way.
@@ -266,6 +319,7 @@ impl VexelApp {
                 self.pending_sub_file = prefs.sub_file.clone().filter(|f| std::path::Path::new(f).exists());
                 self.prefs = prefs;
                 self.prefs_for = path.to_string();
+                self.stream = info;
                 self.s.loading = true;
                 self.s.path = path.to_string();
                 self.resumed = resume.map(|p| (p, 0.0));
@@ -291,6 +345,9 @@ impl VexelApp {
         self.snapshot(wait);
         let pos = if self.s.eof { self.s.duration } else { self.s.time };
         self.lib.record(&self.s.path.clone(), &self.s.title.clone(), self.s.duration, pos);
+        if let Some(info) = self.stream.clone() {
+            self.lib.set_stream(&self.s.path.clone(), &info);
+        }
         self.remember_prefs();
         self.lib.save();
     }
@@ -333,16 +390,16 @@ impl VexelApp {
         self.osd = Some((text.into(), 0.0));
     }
 
+    /// Fire-and-forget: mpv runs these in order on its own thread, so a busy engine
+    /// (a stream buffering, a seek) never stalls the interface.
     fn cmd(&self, args: &[&str]) {
         if let Some(m) = &self.mpv {
-            let _ = m.command(args);
+            let _ = m.command_async(0, args);
         }
     }
 
     fn set(&self, name: &str, value: &str) {
-        if let Some(m) = &self.mpv {
-            m.set(name, value);
-        }
+        self.cmd(&["set", name, value]);
     }
 
     fn pump_events(&mut self) {
@@ -389,7 +446,7 @@ impl VexelApp {
                 Event::EndFile { reason: 0, .. } => self.s.eof = true,
                 Event::EndFile { error: Some(e), .. } => {
                     self.s.loading = false;
-                    toast = Some(format!("Couldn't play this file: {e}"));
+                    toast = Some(if library::is_url(&self.s.path) { format!("Couldn't play this stream: {e}") } else { format!("Couldn't play this file: {e}") });
                 }
                 Event::EndFile { .. } | Event::VideoReconfig | Event::PlaybackRestart | Event::CommandReply(_) | Event::Shutdown => {}
                 Event::Property(name, v) => {
@@ -405,7 +462,10 @@ impl VexelApp {
                         "loop-file" => self.s.loop_file = matches!(&v, Value::Str(s) if s != "no"),
                         "duration" => self.s.duration = num(&v),
                         "pause" => self.s.paused = flag(&v),
-                        "volume" => self.s.volume = num(&v),
+                        // Right after we change it ourselves, mpv's reports lag behind:
+                        // taking them would yank the slider back mid-drag.
+                        "volume" if self.ctx.input(|i| i.time) - self.volume_set_at > 0.5 => self.s.volume = num(&v),
+                        "volume" => {}
                         "mute" => self.s.mute = flag(&v),
                         "media-title" => self.s.title = if let Value::Str(t) = v { t } else { String::new() },
                         "path" => {
@@ -435,6 +495,7 @@ impl VexelApp {
             self.pending_sub_file = None;
         }
         if file_loaded {
+            self.add_stream_subs();
             if let Some(f) = self.pending_sub_file.take() {
                 // Selected again unless another track was picked since.
                 let flag = if self.prefs.sid.is_none() { "select" } else { "auto" };
@@ -513,6 +574,7 @@ impl VexelApp {
             self.set("mute", "no");
         }
         self.s.volume = v;
+        self.volume_set_at = self.ctx.input(|i| i.time);
         self.toast(format!("Volume {v:.0}%{}", if v > 100.0 { " · boost" } else { "" }));
     }
 
@@ -528,8 +590,19 @@ impl VexelApp {
             }
             return;
         }
+        if self.url_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::COMMAND, Key::U)) {
+                self.url_open = false;
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return; // typing in a text field (library search)
+        }
+        // Ctrl+V with a copied link (or file path): play it.
+        let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.clone()) } else { None }));
+        if let Some(text) = pasted {
+            self.paste(&text);
         }
         let mut actions: Vec<fn(&mut VexelApp, &egui::Context)> = Vec::new();
         ctx.input_mut(|i| {
@@ -608,6 +681,7 @@ impl VexelApp {
             on(none, Key::O, |a, _| a.open_dialog());
             on(none, Key::Backspace, |a, _| a.go_home());
             on(Modifiers::COMMAND, Key::O, |a, _| a.open_dialog());
+            on(Modifiers::COMMAND, Key::U, |a, _| a.open_url_dialog());
         });
         for f in actions {
             f(self, ctx);
@@ -752,7 +826,8 @@ impl VexelApp {
             }
         }
         self.settings_page(&ctx, screen);
-        if !self.settings_open {
+        self.url_page(&ctx, screen);
+        if !self.settings_open && !self.url_open {
             self.up_next_card(&ctx, bottom_rect, now);
             self.resume_chip(&ctx, bottom_rect, now);
             self.tools_overlays(&ctx, screen, bottom_rect, now);
@@ -836,6 +911,7 @@ impl VexelApp {
         let title = if self.has_media() && !self.s.title.is_empty() { self.s.title.clone() } else { String::new() };
         let mut close = false;
         let mut go_home = false;
+        let mut open_url = false;
         let (mut open_settings, mut close_settings) = (false, false);
         egui::Area::new(Id::unique("vexel_top")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             ui.set_opacity(vis);
@@ -892,6 +968,9 @@ impl VexelApp {
                         if window_button(ui, Icon::Open, DIM).on_hover_text("Open file (O)").clicked() {
                             self.open_dialog();
                         }
+                        if window_button(ui, Icon::Globe, DIM).on_hover_text("Open a stream (Ctrl+U)").clicked() {
+                            open_url = true;
+                        }
                         if self.has_media() && window_button(ui, Icon::Home, DIM).on_hover_text("Library (Backspace)").clicked() {
                             go_home = true;
                         }
@@ -908,6 +987,9 @@ impl VexelApp {
         }
         if open_settings {
             self.open_settings();
+        }
+        if open_url {
+            self.open_url_dialog();
         }
         if close_settings {
             self.settings_open = false;
@@ -1124,14 +1206,16 @@ impl VexelApp {
         if resp.hovered() || resp.dragged() {
             p.circle_filled(pos2(fill.right(), track.center().y), 6.0, TEXT);
         }
-        if let Some(pos) = resp.interact_pointer_pos() {
-            if resp.dragged() || resp.clicked() {
-                let v = (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * vmax).round();
+        // Follows the pointer from the moment it's pressed, not only once it's dragged or released.
+        if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() || resp.clicked()) {
+            let v = (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * vmax).round();
+            if v != self.s.volume {
                 self.set("volume", &format!("{v}"));
-                self.s.volume = v as f64;
-                if self.s.mute {
-                    self.set("mute", "no");
-                }
+                self.s.volume = v;
+            }
+            self.volume_set_at = ui.input(|i| i.time);
+            if self.s.mute {
+                self.set("mute", "no");
             }
         }
         let resp = resp.on_hover_text(format!("Volume {:.0}%  (scroll or ↑/↓)", self.s.volume));
@@ -1164,13 +1248,14 @@ impl VexelApp {
         // Two pills side by side: open a file now, or build a library from folders.
         let width_of = |t: &str| p.layout_no_wrap(t.to_string(), theme::bold(14.5), TEXT).size().x + 58.0;
         let gap = 12.0;
-        let row_w = width_of("Open media") + gap + width_of("Add folder");
+        let row_w = width_of("Open media") + gap + width_of("Open link") + gap + width_of("Add folder");
         let row = Rect::from_center_size(c + vec2(0.0, 92.0), vec2(row_w, 42.0));
         theme::glow(p, row.left_center() + vec2(width_of("Open media") / 2.0, 0.0), 150.0, VIOLET, 0.7);
-        let (mut open, mut add) = (false, false);
+        let (mut open, mut add, mut link) = (false, false, false);
         let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row_ui.spacing_mut().item_spacing.x = gap;
         open |= home::pill(&mut row_ui, Icon::Open, "Open media", true).clicked();
+        link |= home::pill(&mut row_ui, Icon::Globe, "Open link", false).clicked();
         add |= home::pill(&mut row_ui, Icon::FolderPlus, "Add folder", false).clicked();
         if open {
             self.open_dialog();
@@ -1178,8 +1263,11 @@ impl VexelApp {
         if add {
             self.add_folder();
         }
+        if link {
+            self.open_url_dialog();
+        }
         p.text(c + vec2(0.0, 140.0), Align2::CENTER_CENTER, "Add the folders where your movies and shows live to build your library", theme::font(13.0), MUTED);
-        let hints = "Space play / pause   ·   ← → seek   ·   ↑ ↓ volume   ·   F full screen   ·   O open";
+        let hints = "Space play / pause   ·   ← → seek   ·   ↑ ↓ volume   ·   F full screen   ·   O open   ·   Ctrl+V paste a link";
         p.text(pos2(screen.center().x, screen.bottom() - 34.0), Align2::CENTER_CENTER, hints, theme::font(12.5), MUTED);
     }
 

@@ -9,6 +9,7 @@ mod instance;
 mod library;
 mod mpv;
 mod preview;
+mod protocol;
 mod theme;
 
 use eframe::egui;
@@ -29,6 +30,9 @@ fn main() -> eframe::Result {
     if lib.settings.one_window && mpv_opts.is_empty() && instance::send_to_running(file.as_deref()) {
         return Ok(());
     }
+    // Release builds own the vexel:// link type (debug builds would steal it from them).
+    #[cfg(not(debug_assertions))]
+    protocol::register();
     let icon = egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Vexel")

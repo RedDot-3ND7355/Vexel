@@ -8,7 +8,7 @@ description = "Vexel — a futuristic media player"
 
 [dependencies]
 # glow renderer: libmpv draws video through OpenGL straight into a texture egui shows.
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "default_fonts", "glow", "clipboard"] }
 # libmpv is loaded at runtime from libmpv-2.dll next to the exe (friendly error if missing).
 libloading = "0.8.9"
 # Native open-file dialog.
@@ -17,6 +17,8 @@ rfd = "0.15.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+# Registers the vexel:// link type (for the browser extension) under HKCU.
+winreg = "0.56.0"
 
 [build-dependencies]
 embed-resource = "3.0.12"

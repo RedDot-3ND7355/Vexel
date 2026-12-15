@@ -29,6 +29,8 @@ pub enum Icon {
     Subtitles,
     Camera,
     Settings,
+    /// A stream / web link.
+    Globe,
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -133,6 +135,23 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 }
             }
             p.add(Shape::convex_polygon(vec![at(0.44, 0.39), at(0.6, 0.5), at(0.44, 0.61)], color, Stroke::NONE));
+        }
+        Icon::Globe => {
+            let r = s * 0.36;
+            p.circle_stroke(c, r, stroke);
+            // Meridian (a narrow ellipse) and two parallels.
+            let meridian: Vec<Pos2> = (0..=32)
+                .map(|i| {
+                    let a = i as f32 / 32.0 * std::f32::consts::TAU;
+                    pos2(c.x + r * 0.42 * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(meridian, stroke));
+            p.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], stroke);
+            let k = r * 0.5;
+            let half = (r * r - k * k).sqrt() * 0.92;
+            p.line_segment([pos2(c.x - half, c.y - k), pos2(c.x + half, c.y - k)], Stroke::new(w * 0.8, color));
+            p.line_segment([pos2(c.x - half, c.y + k), pos2(c.x + half, c.y + k)], Stroke::new(w * 0.8, color));
         }
         Icon::Search => {
             p.circle_stroke(at(0.44, 0.44), s * 0.22, stroke);

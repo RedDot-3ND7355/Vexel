@@ -47,3 +47,18 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
     }
     px
 }
+
+#[cfg(test)]
+mod tests {
+    /// Regenerates the browser extension's icons: `cargo test -- --ignored extension_icons`.
+    #[test]
+    #[ignore]
+    fn extension_icons() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension/icons");
+        std::fs::create_dir_all(&dir).unwrap();
+        for size in [16, 32, 48, 128] {
+            let img = image::RgbaImage::from_raw(size, size, super::icon_rgba(size)).unwrap();
+            img.save(dir.join(format!("icon{size}.png"))).unwrap();
+        }
+    }
+}
