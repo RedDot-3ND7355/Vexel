@@ -4,7 +4,65 @@ const $ = (id) => document.getElementById(id);
 
 // `?tab=<id>` lets the popup be opened as a normal page (tests, screenshots).
 const param = new URLSearchParams(location.search).get('tab');
-const tab = param ? await chrome.tabs.get(+param) : (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+
+/** The web page you're looking at. Some Chromium browsers (Maxthon, …) give the popup its
+ *  own window, so "the current window" isn't always the browser window: fall back to the
+ *  last focused normal one. */
+async function pageTab() {
+  if (param) return chrome.tabs.get(+param);
+  const web = (list) => list.find((t) => /^https?:/i.test(t.url || ''));
+  const tries = [
+    () => chrome.tabs.query({ active: true, currentWindow: true }),
+    () => chrome.tabs.query({ active: true, lastFocusedWindow: true }),
+    async () => {
+      const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+      return chrome.tabs.query({ active: true, windowId: w.id });
+    },
+    // The background remembers the web tab you were last on.
+    async () => {
+      const { lastTab } = await chrome.storage.session.get('lastTab');
+      return lastTab ? [await chrome.tabs.get(lastTab)] : [];
+    },
+    () => chrome.tabs.query({ active: true }),
+  ];
+  let any;
+  for (const get of tries) {
+    try {
+      const list = (await get()).filter(Boolean);
+      const t = web(list);
+      if (t) return t;
+      any ||= list.find((t) => t.id >= 0 && !(t.url || '').startsWith(location.origin));
+    } catch {}
+  }
+  return any;
+}
+
+let tab;
+try {
+  tab = await pageTab();
+} catch (e) {
+  tab = null;
+  console.error(e);
+}
+
+/** Copies `text`; some browsers refuse the clipboard API in popups, so fall back to the
+ *  old select-and-copy way. */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {}
+  const box = Object.assign(document.createElement('textarea'), { value: text });
+  box.style.cssText = 'position:fixed;opacity:0';
+  document.body.append(box);
+  box.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {}
+  box.remove();
+  return ok;
+}
 
 function toast(text) {
   const t = Object.assign(document.createElement('div'), { className: 'toast', textContent: text });
@@ -82,8 +140,7 @@ function row(item, best, pageSubs = []) {
   playBtn.disabled = !!item.drm;
   playBtn.addEventListener('click', () => play(item));
   el.querySelector('.copy').addEventListener('click', async () => {
-    await navigator.clipboard.writeText(item.url);
-    toast('Link copied');
+    toast((await copyText(item.url)) ? 'Link copied' : 'Couldn’t copy the link');
   });
   return el;
 }
@@ -106,14 +163,47 @@ function render(state) {
   $('count').textContent = parts.length ? parts.join(' · ') + ' found' : '';
 }
 
-const key = 'tab:' + tab.id;
-render((await chrome.storage.session.get(key))[key]);
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'session' && key in changes) render(changes[key].newValue);
-});
+/** Under "No video caught yet": what the extension sees, so a browser that withholds site
+ *  access (or hides requests) can be told apart from a page that hasn't played yet. */
+async function diagnose() {
+  const lines = [];
+  if (!tab || !/^https?:/i.test(tab.url || '')) {
+    $('diag').textContent = 'This isn’t a web page Vexel can look at.';
+    return;
+  }
+  const origin = new URL(tab.url).origin;
+  let access = true;
+  try {
+    access = await chrome.permissions.contains({ origins: [origin + '/*'] });
+  } catch {}
+  const status = await chrome.runtime.sendMessage({ type: 'status', tabId: tab.id }).catch(() => null);
+  lines.push(`Watching ${new URL(tab.url).host}`);
+  lines.push(access ? 'site access: allowed' : 'site access: NOT allowed');
+  if (status) lines.push(`requests seen: ${status.watched}`);
+  $('diag').textContent = lines.join(' · ');
+  $('allow').hidden = access;
+  $('allow').onclick = async () => {
+    if (await chrome.permissions.request({ origins: [origin + '/*'] }).catch(() => false)) {
+      toast('Allowed: reload the page and play the video');
+      diagnose();
+    }
+  };
+}
 
-$('page').disabled = !/^https?:/i.test(tab.url || '');
-$('page').addEventListener('click', () => play({ url: tab.url }));
+try {
+  if (!tab) throw new Error('Couldn’t find the tab you’re looking at.');
+  const key = 'tab:' + tab.id;
+  render((await chrome.storage.session.get(key))[key]);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'session' && key in changes) render(changes[key].newValue);
+  });
+  diagnose();
+  $('page').disabled = !/^https?:/i.test(tab.url || '');
+  $('page').addEventListener('click', () => play({ url: tab.url }));
+} catch (e) {
+  $('empty').hidden = false;
+  $('diag').textContent = `Error: ${e?.message || e}`;
+}
 
 const { pause = true } = await chrome.storage.local.get('pause');
 $('pause').checked = pause;

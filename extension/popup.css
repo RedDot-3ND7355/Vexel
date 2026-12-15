@@ -121,3 +121,6 @@ footer { padding: 6px 12px 14px; border-top: 1px solid var(--edge); margin-top: 
 .check input { accent-color: var(--violet); margin: 0; }
 
 .toast { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); background: #1b1e2e; border: 1px solid var(--edge); padding: 7px 14px; border-radius: 999px; font-size: 12px; }
+
+.diag { margin-top: 10px; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+[hidden] { display: none !important; }

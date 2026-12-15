@@ -9,6 +9,8 @@ const MAX_ITEMS = 40;
 
 /** tabId → { items: [...] }. Mirrored to storage.session, as Chrome stops idle workers. */
 const tabs = new Map();
+/** tabId → how many of its responses we've seen (the popup shows it when nothing's found). */
+const watched = new Map();
 /** requestId → the request headers a host may check (Referer, Origin, User-Agent). */
 const asked = new Map();
 
@@ -28,11 +30,25 @@ function save(tabId) {
 chrome.webRequest.onBeforeRequest.addListener(
   async (d) => {
     if (d.tabId < 0 || d.documentLifecycle === 'prerender') return;
+    watched.delete(d.tabId);
     await ready;
     if (tabs.delete(d.tabId)) save(d.tabId);
   },
   { urls: ['<all_urls>'], types: ['main_frame'] },
 );
+
+// The web tab you were last on: browsers whose popup is its own window (Maxthon, …) don't
+// always say which tab the popup was opened over.
+function remember(tab) {
+  if (tab?.id >= 0 && /^https?:/i.test(tab.url || '')) chrome.storage.session.set({ lastTab: tab.id }).catch(() => {});
+}
+chrome.tabs.onActivated.addListener(({ tabId }) => chrome.tabs.get(tabId).then(remember, () => {}));
+chrome.tabs.onUpdated.addListener((_id, change, tab) => {
+  if (tab.active && (change.url || change.status === 'complete')) remember(tab);
+});
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId >= 0) chrome.tabs.query({ active: true, windowId }).then((t) => remember(t[0]), () => {});
+});
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ready;
@@ -57,7 +73,10 @@ chrome.webRequest.onSendHeaders.addListener(
 
 // onResponseStarted rather than onHeadersReceived: it also fires for answers from the
 // browser cache (a reloaded page gets its playlist from there).
-chrome.webRequest.onResponseStarted.addListener((d) => void seen(d), WATCH, ['responseHeaders']);
+chrome.webRequest.onResponseStarted.addListener((d) => {
+  if (d.tabId >= 0) watched.set(d.tabId, (watched.get(d.tabId) || 0) + 1);
+  void seen(d);
+}, WATCH, ['responseHeaders']);
 chrome.webRequest.onErrorOccurred.addListener((d) => asked.delete(d.requestId), WATCH);
 
 async function seen(d) {
@@ -458,6 +477,10 @@ async function play(tabId, item) {
 globalThis.vexelTest = { findMaster, pageSubtitles, play };
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+  if (msg?.type === 'status') {
+    reply({ watched: watched.get(msg.tabId) || 0 });
+    return;
+  }
   if (msg?.type === 'play') {
     play(msg.tabId, msg.item).then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
     return true;

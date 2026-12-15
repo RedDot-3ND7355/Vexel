@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Vexel: play in Vexel",
   "short_name": "Vexel",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "description": "Finds the video streams a page plays (HLS, DASH, MP4…) and opens them in the Vexel media player.",
   "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
   "action": {
@@ -11,7 +11,7 @@
     "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png" }
   },
   "background": { "service_worker": "background.js", "type": "module" },
-  "permissions": ["webRequest", "storage", "contextMenus", "scripting", "declarativeNetRequestWithHostAccess"],
+  "permissions": ["webRequest", "storage", "contextMenus", "scripting", "declarativeNetRequestWithHostAccess", "clipboardWrite"],
   "host_permissions": ["<all_urls>"],
   "minimum_chrome_version": "116"
 }
