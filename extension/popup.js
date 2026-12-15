@@ -31,6 +31,9 @@ function facts(item) {
   if (item.master && levels > 1) f.push(`${levels} qualities`);
   else if (item.variant && !item.audio) f.push('one quality');
   if (item.size && item.kind !== 'HLS' && item.kind !== 'DASH') f.push(formatSize(item.size)); // a playlist's own size says nothing
+  if (!f.length && (item.kind === 'HLS' || item.kind === 'DASH')) {
+    return item.unread ? 'Couldn’t read the details (hover to see why)' : 'Reading the details…';
+  }
   return f.join(' · ');
 }
 
@@ -46,21 +49,19 @@ function tech(item) {
   return f.join(' · ');
 }
 
-/** "Audio: Japanese, English · Subtitles: English, Spanish" (in the stream, plus the page's files). */
+/** [audio line, subtitles line]: in the stream, plus the page's subtitle files. */
 function langs(item, pageSubs) {
   const names = (list) => (list || []).map((t) => t.name).filter(Boolean);
-  const f = [];
   const audio = names(item.audios);
-  if (audio.length) f.push(`Audio: ${audio.join(', ')}`);
-  const subs = [...names(item.subtitles), ...pageSubs];
-  if (subs.length) f.push(`Subtitles: ${[...new Set(subs)].join(', ')}`);
-  return f.join('  ·  ');
+  const subs = [...new Set([...names(item.subtitles), ...pageSubs])];
+  return [audio.length ? `Audio: ${audio.join(', ')}` : '', subs.length ? `Subtitles: ${subs.join(', ')}` : ''];
 }
 
 /** Hover text: the link and the quality ladder. */
 function tooltip(item) {
   const ladder = (item.qualities || []).map((q) => `${resolutionName(q.h).padEnd(6)} ${formatBitrate(q.bw)}`);
-  return [item.url, ...(ladder.length > 1 ? ['', 'Qualities:', ...ladder] : [])].join('\n');
+  const why = item.unread ? ['', `Details: ${item.unread}`] : [];
+  return [item.url, ...(ladder.length > 1 ? ['', 'Qualities:', ...ladder] : []), ...why].join('\n');
 }
 
 function row(item, best, pageSubs = []) {
@@ -70,7 +71,9 @@ function row(item, best, pageSubs = []) {
   kind.classList.add(item.drm ? 'drm' : item.kind === 'HLS' ? 'hls' : item.kind === 'DASH' ? 'dash' : 'file');
   el.querySelector('.facts').textContent = facts(item);
   el.querySelector('.tech').textContent = tech(item);
-  el.querySelector('.langs').textContent = langs(item, pageSubs);
+  const [audio, subs] = langs(item, pageSubs);
+  el.querySelector('.audio-langs').textContent = audio;
+  el.querySelector('.sub-langs').textContent = subs;
   el.querySelector('.name').textContent = fileName(item.url);
   el.querySelector('.host').textContent = hostOf(item.url);
   el.title = tooltip(item);

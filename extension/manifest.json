@@ -11,7 +11,7 @@
     "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png" }
   },
   "background": { "service_worker": "background.js", "type": "module" },
-  "permissions": ["webRequest", "storage", "contextMenus", "scripting"],
+  "permissions": ["webRequest", "storage", "contextMenus", "scripting", "declarativeNetRequestWithHostAccess"],
   "host_permissions": ["<all_urls>"],
   "minimum_chrome_version": "116"
 }

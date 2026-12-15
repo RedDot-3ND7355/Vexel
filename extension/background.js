@@ -184,28 +184,68 @@ function markParts(t, item) {
   }
 }
 
-/** A playlist's text, fetched from inside the frame whose player loaded it, so the host
- *  sees its own page asking (Referer, Origin, cookies). Hosts often refuse anyone else. */
-async function fetchText(tabId, frameId, url) {
+/** Gives up on `promise` after `ms` (a stalled host must not hold up the list). */
+function within(ms, promise) {
+  return Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(`timed out after ${ms / 1000} s`)), ms))]);
+}
+
+/** Runs inside the page: the playlist's text, or why not. Self-contained. */
+async function pageFetchText(u) {
   try {
-    const [r] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId ?? 0] },
-      func: (u) =>
-        fetch(u, { credentials: 'include' })
-          .then((r) => (r.ok ? r.text() : null))
-          .then((t) => t && t.slice(0, 1_000_000))
-          .catch(() => null),
-      args: [url],
+    const r = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return { why: `host answered ${r.status}` };
+    return { text: (await r.text()).slice(0, 1_000_000) };
+  } catch (e) {
+    return { why: String(e?.message || e) };
+  }
+}
+
+let ruleSeq = 0;
+
+/** Runs `run` while our own requests to `url`'s host carry the headers the page's player
+ *  used (`src.referer`, `src.origin`): hosts that only answer their player check them.
+ *  A short-lived session rule, for requests that aren't from a tab (ours). */
+async function asThePage(src, url, run) {
+  const set = [];
+  if (src?.referer) set.push({ header: 'referer', operation: 'set', value: src.referer });
+  set.push(src?.origin ? { header: 'origin', operation: 'set', value: src.origin } : { header: 'origin', operation: 'remove' });
+  const id = 1 + (ruleSeq++ % 100000);
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [id],
+      addRules: [{
+        id,
+        priority: 1,
+        action: { type: 'modifyHeaders', requestHeaders: set },
+        condition: { requestDomains: [new URL(url).hostname], tabIds: [chrome.tabs.TAB_ID_NONE], resourceTypes: ['xmlhttprequest', 'other'] },
+      }],
     });
-    if (typeof r?.result === 'string') return r.result;
   } catch {
-    // The frame is gone or off limits: try on our own.
+    return run(); // no rule: ask plainly
   }
   try {
-    const r = await fetch(url, { credentials: 'include' });
-    if (r.ok) return (await r.text()).slice(0, 1_000_000);
-  } catch {}
-  return null;
+    return await run();
+  } finally {
+    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }).catch(() => {});
+  }
+}
+
+/** A playlist's text, asked for the way the page's player asked (same Referer / Origin);
+ *  else from inside the frame that loaded it. `{ text }` or `{ why }` (each attempt's
+ *  reason, shown when hovering the card). `src`: the item, for its headers and frame. */
+async function fetchText(tabId, src, url) {
+  const why = [];
+  const own = await asThePage(src, url, () => pageFetchText(url));
+  if (typeof own.text === 'string') return own;
+  why.push(`with the page's headers: ${own.why}`);
+  try {
+    const [r] = await within(9000, chrome.scripting.executeScript({ target: { tabId, frameIds: [src?.frameId ?? 0] }, func: pageFetchText, args: [url] }));
+    if (typeof r?.result?.text === 'string') return { text: r.result.text };
+    why.push(`from the page: ${r?.result?.why || 'no answer'}`);
+  } catch (e) {
+    why.push(`from the page: ${e?.message || e}`);
+  }
+  return { why: why.join('; ') };
 }
 
 /** Up to `count` bytes of a file from `from` on, by HTTP range. Self-contained: it also runs
@@ -213,7 +253,7 @@ async function fetchText(tabId, frameId, url) {
  *  so a whole video is never downloaded. Base64, as results must be plain data. */
 async function readRange(u, from, count) {
   try {
-    const r = await fetch(u, { credentials: 'include', headers: { Range: `bytes=${from}-${from + count - 1}` } });
+    const r = await fetch(u, { credentials: 'include', headers: { Range: `bytes=${from}-${from + count - 1}` }, signal: AbortSignal.timeout(15000) });
     if (!r.ok || !r.body || (from > 0 && r.status !== 206)) return null;
     const reader = r.body.getReader();
     const all = new Uint8Array(count);
@@ -234,13 +274,14 @@ async function readRange(u, from, count) {
   }
 }
 
-async function fetchBytes(tabId, frameId, url, from, count) {
-  let b64 = null;
-  try {
-    const [r] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId ?? 0] }, func: readRange, args: [url, from, count] });
-    b64 = r?.result ?? null;
-  } catch {}
-  b64 ??= await readRange(url, from, count);
+async function fetchBytes(tabId, src, url, from, count) {
+  let b64 = await asThePage(src, url, () => readRange(url, from, count));
+  if (b64 === null) {
+    try {
+      const [r] = await within(20000, chrome.scripting.executeScript({ target: { tabId, frameIds: [src?.frameId ?? 0] }, func: readRange, args: [url, from, count] }));
+      b64 = r?.result ?? null;
+    } catch {}
+  }
   return b64 === null ? null : Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 }
 
@@ -248,8 +289,8 @@ async function fetchBytes(tabId, frameId, url, from, count) {
  *  (web-optimized), or after the video data, which the box sizes lead us to. */
 async function inspectFile(tabId, url) {
   await ready;
-  const frameId = tabs.get(tabId)?.items.find((i) => i.url === url)?.frameId;
-  const head = await fetchBytes(tabId, frameId, url, 0, 1 << 20);
+  const src = tabs.get(tabId)?.items.find((i) => i.url === url);
+  const head = await fetchBytes(tabId, src, url, 0, 1 << 20);
   if (!head) return;
   const boxes = mp4Boxes(head);
   if (!['ftyp', 'moov', 'free', 'wide', 'skip', 'mdat'].includes(boxes[0]?.type)) return; // not an MP4
@@ -260,12 +301,12 @@ async function inspectFile(tabId, url) {
   for (let hop = 0; !facts && hop < 6; hop++) {
     if (moov) {
       if (moov.size > 64e6) break;
-      const b = await fetchBytes(tabId, frameId, url, moov.at, moov.size);
+      const b = await fetchBytes(tabId, src, url, moov.at, moov.size);
       const m = b && mp4Boxes(b)[0];
       if (m?.type === 'moov' && m.end <= b.length) facts = parseMoov(b, m.body, m.end);
       break;
     }
-    const b = await fetchBytes(tabId, frameId, url, next, 16);
+    const b = await fetchBytes(tabId, src, url, next, 16);
     const box = b && mp4Boxes(b, 0, b.length, next)[0];
     if (!box) break;
     if (box.type === 'moov') moov = box;
@@ -282,29 +323,64 @@ async function inspectFile(tabId, url) {
 /** Reads a playlist to tell the full stream from one quality of it, and spot DRM. */
 async function inspect(tabId, url, kind) {
   await ready;
-  const frameId = tabs.get(tabId)?.items.find((i) => i.url === url)?.frameId;
-  const text = await fetchText(tabId, frameId, url);
-  if (!text) return; // the host only answers its own player: we just know less about this one
-  const facts = inspectPlaylist(kind, text);
+  const find = () => tabs.get(tabId)?.items.find((i) => i.url === url || keyOf(i.url) === keyOf(url));
+  const src = find();
+  const got = await fetchText(tabId, src, url);
+  const facts = got.text ? inspectPlaylist(kind, got.text) : {};
+  if (!got.text || !Object.keys(facts).length) {
+    // The host only answers its own player: say so (hover the card for why).
+    const item = find();
+    if (item) {
+      item.unread = got.why || 'not a playlist';
+      save(tabId);
+    }
+    return;
+  }
+  const text = got.text;
   if (facts.master && kind === 'HLS') {
     const refs = playlistRefs(text, url);
     facts.parts = refs.variants;
     facts.audioParts = refs.audio;
+  }
+  const t = tabs.get(tabId);
+  const item = find();
+  if (!item) return;
+  delete item.unread;
+  Object.assign(item, facts);
+  for (const other of t.items) if (other !== item) markParts(t, other);
+  save(tabId); // show what we know now; the length may take another request
+  if (facts.master && kind === 'HLS' && !facts.duration) {
     // A master doesn't say how long it is; its first quality level does.
     const lines = text.split(/\r?\n/);
     const at = lines.findIndex((l) => l.startsWith('#EXT-X-STREAM-INF'));
     const uri = lines.slice(at + 1).find((l) => l.trim() && !l.startsWith('#'));
-    const level = uri && (await fetchText(tabId, frameId, new URL(uri.trim(), url).href));
-    const lf = level ? inspectPlaylist('HLS', level) : {};
-    if (lf.duration) facts.duration = lf.duration;
-    if (lf.live) facts.live = true;
+    const level = uri ? await fetchText(tabId, src, new URL(uri.trim(), url).href) : {};
+    const lf = level.text ? inspectPlaylist('HLS', level.text) : {};
+    if (lf.duration || lf.live) {
+      Object.assign(item, lf.duration ? { duration: lf.duration } : {}, lf.live ? { live: true } : {});
+      save(tabId);
+    }
   }
+  if (kind === 'HLS' && item.variant) discoverMaster(tabId, item);
+}
+
+/** The player only loaded one quality level (or an audio track): find the master now, so
+ *  the list shows the whole stream with all its details, not just one piece of it. */
+async function discoverMaster(tabId, item) {
   const t = tabs.get(tabId);
-  const item = t?.items.find((i) => i.url === url);
-  if (!item || !Object.keys(facts).length) return;
-  Object.assign(item, facts);
-  for (const other of t.items) if (other !== item) markParts(t, other);
+  const k = keyOf(item.url);
+  if (!t || t.items.some((m) => m.master && (m.parts?.includes(k) || m.audioParts?.includes(k)))) return;
+  const dir = keyOf(new URL('.', item.url).href);
+  t.probed ||= [];
+  if (t.probed.includes(dir)) return; // each folder once
+  t.probed.push(dir);
+  const master = await findMaster(tabId, item).catch(() => null);
+  if (!master || t.items.some((i) => keyOf(i.url) === keyOf(master.url))) return;
+  const { url, referer, origin, ua, frameId } = master;
+  // Listed just before the piece it was found from, so it sorts ahead of it.
+  t.items.push({ url, kind: 'HLS', size: 0, referer, origin, ua, frameId, seen: item.seen - 1 });
   save(tabId);
+  inspect(tabId, url, 'HLS');
 }
 
 /** The master playlist behind one quality level or audio track: quality levels often have
@@ -322,7 +398,7 @@ async function findMaster(tabId, item) {
       const u = new URL(name, item.url);
       u.search = q;
       if (keyOf(u.href) === k) continue;
-      const text = await fetchText(tabId, item.frameId, u.href);
+      const { text } = await fetchText(tabId, item, u.href);
       if (!text || !inspectPlaylist('HLS', text).master) continue;
       const refs = playlistRefs(text, u.href);
       if (refs.variants.includes(k) || refs.audio.includes(k)) return { ...item, url: u.href, master: true };
