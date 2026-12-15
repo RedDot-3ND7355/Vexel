@@ -26,6 +26,7 @@ pub enum Icon {
     Search,
     FolderPlus,
     Chapters,
+    Subtitles,
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -142,6 +143,13 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             p.line_segment([at(0.49, 0.44), at(0.49, 0.68)], stroke);
             p.line_segment([at(0.37, 0.56), at(0.61, 0.56)], stroke);
+        }
+        Icon::Subtitles => {
+            let body = Rect::from_min_max(at(0.14, 0.24), at(0.86, 0.76));
+            p.rect_stroke(body, CornerRadius::same((s * 0.1) as u8), stroke, StrokeKind::Middle);
+            p.line_segment([at(0.28, 0.5), at(0.46, 0.5)], stroke);
+            p.line_segment([at(0.54, 0.5), at(0.72, 0.5)], stroke);
+            p.line_segment([at(0.28, 0.63), at(0.62, 0.63)], stroke);
         }
         Icon::Chapters => {
             for y in [0.3, 0.5, 0.7] {

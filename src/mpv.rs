@@ -170,6 +170,8 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("chapter-list", FORMAT_NONE),
     ("track-list", FORMAT_NONE),
     ("demuxer-cache-time", FORMAT_DOUBLE),
+    ("sub-delay", FORMAT_DOUBLE),
+    ("audio-delay", FORMAT_DOUBLE),
 ];
 
 fn cstr(s: &str) -> CString {
@@ -307,6 +309,13 @@ impl Mpv {
         // SAFETY: mpv copies the arguments before returning.
         let rc = unsafe { (self.api.command_async)(self.h, id, ptrs.as_mut_ptr()) };
         if rc < 0 { Err(self.error(rc)) } else { Ok(()) }
+    }
+
+    /// Like [`Mpv::set`], reporting whether mpv accepted it.
+    pub fn try_set(&self, name: &str, value: &str) -> bool {
+        let (n, v) = (cstr(name), cstr(value));
+        // SAFETY: valid handle and NUL-terminated strings.
+        unsafe { (self.api.set_property_string)(self.h, n.as_ptr(), v.as_ptr()) >= 0 }
     }
 
     pub fn set(&self, name: &str, value: &str) {

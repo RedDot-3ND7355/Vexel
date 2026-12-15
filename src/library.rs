@@ -18,6 +18,11 @@ use crate::mpv::{Event, Mpv};
 
 pub const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "m4v", "webm", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "ogv", "3gp", "hevc"];
 pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "alac", "ape"];
+pub const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx", "smi"];
+
+pub fn is_subtitle(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).is_some_and(|e| SUB_EXTS.contains(&e.as_str()))
+}
 const MAX_HISTORY: usize = 300;
 
 pub fn now_secs() -> i64 {
@@ -78,6 +83,54 @@ pub struct Entry {
     /// Unix seconds.
     pub last_played: i64,
     pub finished: bool,
+    /// Track / delay choices made for this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefs: Option<TrackPrefs>,
+}
+
+/// Per-file choices, re-applied when the file is opened again.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TrackPrefs {
+    /// mpv track id, or "no" for off. None = automatic.
+    #[serde(default)]
+    pub sid: Option<String>,
+    #[serde(default)]
+    pub aid: Option<String>,
+    #[serde(default)]
+    pub sub_delay: f64,
+    #[serde(default)]
+    pub audio_delay: f64,
+    /// A subtitle file the user loaded by hand (selected when it was chosen).
+    #[serde(default)]
+    pub sub_file: Option<String>,
+}
+
+/// How subtitles look, everywhere.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SubStyle {
+    pub preset: usize,
+    /// mpv sub-scale.
+    pub scale: f64,
+    /// Lift above the bottom edge, in % of the screen height.
+    pub raise: f64,
+    /// Restyle ASS/SSA subtitles too (they normally keep their own look).
+    pub override_ass: bool,
+}
+
+impl Default for SubStyle {
+    fn default() -> Self {
+        SubStyle { preset: 0, scale: 1.0, raise: 0.0, override_ass: false }
+    }
+}
+
+/// Audio extras, everywhere.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioFx {
+    /// Dynamic range compression: quieter explosions, louder dialogue.
+    pub night: bool,
+    pub stereo: bool,
 }
 
 impl Entry {
@@ -106,6 +159,10 @@ pub struct Library {
     pub volume: Option<f64>,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub sub_style: SubStyle,
+    #[serde(default)]
+    pub audio_fx: AudioFx,
 }
 
 impl Library {
@@ -150,6 +207,18 @@ impl Library {
         e.last_played = now_secs();
         self.entries.insert(0, e);
         self.entries.truncate(MAX_HISTORY);
+    }
+
+    /// Stores (or clears, when all default) the per-file choices for `path`, if it's in history.
+    pub fn set_prefs(&mut self, path: &str, prefs: &TrackPrefs) {
+        let k = key(path);
+        if let Some(e) = self.entries.iter_mut().find(|e| key(&e.path) == k) {
+            e.prefs = (*prefs != TrackPrefs::default()).then(|| prefs.clone());
+        }
+    }
+
+    pub fn prefs(&self, path: &str) -> TrackPrefs {
+        self.get(path).and_then(|e| e.prefs.clone()).unwrap_or_default()
     }
 
     pub fn resume_point(&self, path: &str) -> Option<f64> {

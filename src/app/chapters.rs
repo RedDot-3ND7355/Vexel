@@ -68,7 +68,7 @@ impl VexelApp {
         }
         let w = 380.0;
         let row_h = 66.0;
-        let max_list = (bar.top() - 12.0 - 80.0 - 60.0).max(120.0);
+        let max_list = (bar.top() - 12.0 - 72.0 - 52.0).max(70.0);
         let current = self.chapter_index();
         let mut jump = None;
         let resp = egui::Area::new(Id::unique("vexel_chapters"))
