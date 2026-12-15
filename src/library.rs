@@ -151,7 +151,7 @@ pub fn is_finished(position: f64, duration: f64) -> bool {
     duration > 0.0 && duration - position < (duration * 0.05).max(30.0).min(duration * 0.5)
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Library {
     pub entries: Vec<Entry>,
     pub folders: Vec<String>,
@@ -163,6 +163,19 @@ pub struct Library {
     pub sub_style: SubStyle,
     #[serde(default)]
     pub audio_fx: AudioFx,
+    /// Keep voices at their normal pitch when the speed changes.
+    #[serde(default = "yes")]
+    pub pitch_correction: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Library { entries: Vec::new(), folders: Vec::new(), volume: None, muted: false, sub_style: SubStyle::default(), audio_fx: AudioFx::default(), pitch_correction: true }
+    }
 }
 
 impl Library {

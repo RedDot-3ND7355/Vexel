@@ -463,13 +463,13 @@ pub fn fmt_delay(v: f64) -> String {
     if v.abs() < 0.0005 { "0 ms".into() } else if v.abs() < 1.0 { format!("{:+.0} ms", v * 1000.0) } else { format!("{v:+.2} s") }
 }
 
-fn section(ui: &mut Ui, text: &str) {
+pub(super) fn section(ui: &mut Ui, text: &str) {
     ui.add_space(10.0);
     ui.label(egui::RichText::new(text).font(theme::bold(11.5)).color(DIM).extra_letter_spacing(1.4));
     ui.add_space(2.0);
 }
 
-fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
+pub(super) fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), theme::bold(13.5), TEXT);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 26.0, 30.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
@@ -483,7 +483,7 @@ fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn small_button(ui: &mut Ui, icon: Icon, text: &str) -> egui::Response {
+pub(super) fn small_button(ui: &mut Ui, icon: Icon, text: &str) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), theme::font(13.5), TEXT);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 44.0, 32.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
@@ -587,7 +587,7 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f64, min: f64, max: f64, fmt: im
     changed
 }
 
-fn toggle(ui: &mut Ui, label: &str, desc: &str, on: &mut bool) -> bool {
+pub(super) fn toggle(ui: &mut Ui, label: &str, desc: &str, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);

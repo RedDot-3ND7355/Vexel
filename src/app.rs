@@ -5,6 +5,7 @@
 mod chapters;
 mod home;
 mod studio;
+mod tools;
 
 use std::time::Duration;
 
@@ -49,6 +50,9 @@ struct State {
     chapters: Vec<(f64, String)>,
     sub_delay: f64,
     audio_delay: f64,
+    ab_a: Option<f64>,
+    ab_b: Option<f64>,
+    loop_file: bool,
 }
 
 pub struct VexelApp {
@@ -100,6 +104,19 @@ pub struct VexelApp {
     sub_margin: i32,
     /// File `prefs` belong to.
     prefs_for: String,
+    tools_open: bool,
+    tools_button: Rect,
+    /// When a frame step was asked for: the next position update (within a second)
+    /// shows the exact time.
+    frame_toast: f64,
+    shot_pending: Option<std::path::PathBuf>,
+    shot_chip: Option<(std::path::PathBuf, f64)>,
+    flash_at: f64,
+    hold_start: Option<f64>,
+    /// Speed to go back to when a press-and-hold 2× ends.
+    hold_speed: Option<f64>,
+    wheel_seek: f64,
+    wheel_speed: f64,
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -156,6 +173,16 @@ impl VexelApp {
             pending_sub_file: None,
             sub_margin: -1,
             prefs_for: String::new(),
+            tools_open: false,
+            tools_button: Rect::NOTHING,
+            frame_toast: -10.0,
+            shot_pending: None,
+            shot_chip: None,
+            flash_at: -10.0,
+            hold_start: None,
+            hold_speed: None,
+            wheel_seek: 0.0,
+            wheel_speed: 0.0,
         };
         if let Some(m) = &app.mpv {
             if let Some(v) = app.lib.volume {
@@ -165,6 +192,7 @@ impl VexelApp {
                 m.set("mute", "yes");
             }
             studio::apply_sub_style(m, &app.lib.sub_style);
+            m.set("audio-pitch-correction", if app.lib.pitch_correction { "yes" } else { "no" });
             let fx_ok = studio::apply_audio_fx(m, &app.lib.audio_fx);
             #[cfg(debug_assertions)]
             if std::env::var_os("VEXEL_DEBUG").is_some() {
@@ -285,6 +313,8 @@ impl VexelApp {
         let mut snapshot_done = false;
         let mut file_loaded = false;
         let mut path_changed = false;
+        let mut shot_done = false;
+        let mut time_moved = false;
         let was_paused = self.s.paused;
         let (old_vol, old_mute) = (self.s.volume, self.s.mute);
         for ev in m.events() {
@@ -303,7 +333,15 @@ impl VexelApp {
                     self.s.eof = false;
                     self.s.width = 0.0;
                     self.s.cache_time = 0.0;
+                    // A-B loop and repeat belong to the file they were set on.
+                    self.s.ab_a = None;
+                    self.s.ab_b = None;
+                    self.s.loop_file = false;
+                    m.set("ab-loop-a", "no");
+                    m.set("ab-loop-b", "no");
+                    m.set("loop-file", "no");
                 }
+                Event::CommandReply(tools::SHOT_REPLY) => shot_done = true,
                 Event::CommandReply(SNAPSHOT_REPLY) => snapshot_done = true,
                 Event::FileLoaded => {
                     self.s.loading = false;
@@ -319,7 +357,13 @@ impl VexelApp {
                     let num = |v: &Value| if let Value::Num(n) = v { *n } else { 0.0 };
                     let flag = |v: &Value| matches!(v, Value::Flag(true));
                     match name {
-                        "time-pos" => self.s.time = num(&v),
+                        "time-pos" => {
+                            self.s.time = num(&v);
+                            time_moved = true;
+                        }
+                        "ab-loop-a" => self.s.ab_a = if let Value::Num(n) = v { Some(n) } else { None },
+                        "ab-loop-b" => self.s.ab_b = if let Value::Num(n) = v { Some(n) } else { None },
+                        "loop-file" => self.s.loop_file = matches!(&v, Value::Str(s) if s != "no"),
                         "duration" => self.s.duration = num(&v),
                         "pause" => self.s.paused = flag(&v),
                         "volume" => self.s.volume = num(&v),
@@ -371,6 +415,13 @@ impl VexelApp {
         }
         if let Some(t) = toast {
             self.toast(t);
+        }
+        if shot_done {
+            self.screenshot_done();
+        }
+        if time_moved && self.ctx.input(|i| i.time) - self.frame_toast < 1.0 {
+            self.frame_toast = -10.0;
+            self.toast(format!("Frame  ·  {}", tools::fmt_time_ms(self.s.time)));
         }
         if snapshot_done {
             if let Some(p) = self.snapshot_for.take() {
@@ -436,6 +487,7 @@ impl VexelApp {
             // egui ignores extra Shift/Alt when matching, so Shift+X must come before X.
             on(Modifiers::SHIFT, Key::ArrowLeft, |a, _| a.seek_by(-60.0));
             on(Modifiers::SHIFT, Key::ArrowRight, |a, _| a.seek_by(60.0));
+            on(Modifiers::SHIFT, Key::S, |a, _| a.screenshot(false));
             on(Modifiers::SHIFT, Key::G, |a, _| a.nudge_delay(false, -0.1));
             on(Modifiers::SHIFT, Key::H, |a, _| a.nudge_delay(false, 0.1));
             on(none, Key::Space, |a, _| a.toggle_pause());
@@ -454,9 +506,8 @@ impl VexelApp {
             on(none, Key::F, |a, c| a.toggle_fullscreen(c));
             on(none, Key::Enter, |a, c| a.toggle_fullscreen(c));
             on(none, Key::Escape, |a, c| {
-                if a.chapters_open || a.studio_open {
-                    a.chapters_open = false;
-                    a.studio_open = false;
+                if a.chapters_open || a.studio_open || a.tools_open {
+                    a.close_panels();
                 } else {
                     c.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 }
@@ -464,13 +515,32 @@ impl VexelApp {
             on(none, Key::PageDown, |a, _| a.chapter_step(1));
             on(none, Key::PageUp, |a, _| a.chapter_step(-1));
             on(none, Key::C, |a, _| {
-                a.chapters_open = !a.chapters_open && !a.s.chapters.is_empty();
-                a.studio_open = false;
+                let open = !a.chapters_open && !a.s.chapters.is_empty();
+                a.close_panels();
+                a.chapters_open = open;
             });
             on(none, Key::T, |a, _| {
-                a.studio_open = !a.studio_open && a.has_media();
-                a.chapters_open = false;
+                let open = !a.studio_open && a.has_media();
+                a.close_panels();
+                a.studio_open = open;
             });
+            on(none, Key::P, |a, _| {
+                let open = !a.tools_open && a.has_media();
+                a.close_panels();
+                a.tools_open = open;
+            });
+            on(none, Key::S, |a, _| a.screenshot(true));
+            on(none, Key::A, |a, _| a.ab_loop());
+            on(none, Key::R, |a, _| a.toggle_repeat());
+            on(none, Key::OpenBracket, |a, _| a.step_speed(-1));
+            on(none, Key::CloseBracket, |a, _| a.step_speed(1));
+            on(none, Key::Equals, |a, _| {
+                if a.has_media() {
+                    a.set_speed(1.0);
+                }
+            });
+            on(none, Key::Comma, |a, _| a.frame_step(-1));
+            on(none, Key::Period, |a, _| a.frame_step(1));
             on(none, Key::V, |a, _| a.cycle_track("sub"));
             on(none, Key::B, |a, _| a.cycle_track("audio"));
             on(none, Key::G, |a, _| a.nudge_delay(true, -0.1));
@@ -547,7 +617,7 @@ impl VexelApp {
         let over_bars = pointer.is_some_and(|p| top_rect.expand(6.0).contains(p) || bottom_rect.expand(6.0).contains(p));
 
         let idle_for = now - self.last_input;
-        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || self.chapters_open || self.studio_open || idle_for < HIDE_AFTER;
+        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || self.chapters_open || self.studio_open || self.tools_open || idle_for < HIDE_AFTER;
         let vis = ctx.animate_bool_with_time(Id::unique("vexel_bars"), show, 0.22);
         // Subtitles step up above the control bar while it shows (mpv's 720p-scaled units).
         if self.has_media() {
@@ -571,10 +641,10 @@ impl VexelApp {
         let stage = ui.interact(screen, ui.scope_id().with("stage"), Sense::click());
         let resizing = self.resize_edges(&ctx, screen);
         if !resizing && self.has_media() {
-            if stage.clicked() {
-                if self.chapters_open || self.studio_open {
-                    self.chapters_open = false;
-                    self.studio_open = false;
+            let held = self.hold_gesture(&stage, now);
+            if stage.clicked() && !held {
+                if self.chapters_open || self.studio_open || self.tools_open {
+                    self.close_panels();
                 } else {
                     self.toggle_pause();
                 }
@@ -587,6 +657,7 @@ impl VexelApp {
                 if wheel.abs() > 0.5 {
                     self.change_volume((wheel / 12.0) as f64);
                 }
+                self.wheel_gestures(&ctx);
             }
         }
         if !show && self.has_media() && !resizing {
@@ -614,10 +685,12 @@ impl VexelApp {
                 self.control_bar(&ctx, bottom_rect, vis);
                 self.chapters_panel(&ctx, bottom_rect, vis);
                 self.studio_panel(&ctx, bottom_rect, vis);
+                self.tools_panel(&ctx, bottom_rect, vis);
             }
         }
         self.resume_chip(&ctx, bottom_rect, now);
         self.draw_osd(&ctx, screen, now, vis);
+        self.tools_overlays(&ctx, screen, bottom_rect, now);
         self.drop_overlay(&ctx, screen);
     }
 
@@ -814,22 +887,23 @@ impl VexelApp {
                     let b = icon_button(&mut rt, Icon::Subtitles, 34.0, if self.studio_open { CYAN } else { TEXT }).on_hover_text("Subtitles & audio (T)");
                     self.studio_button = b.rect;
                     if b.clicked() {
-                        self.studio_open = !self.studio_open;
-                        self.chapters_open = false;
+                        let open = !self.studio_open;
+                        self.close_panels();
+                        self.studio_open = open;
                     }
                     if !self.s.chapters.is_empty() {
                         let b = icon_button(&mut rt, Icon::Chapters, 34.0, if self.chapters_open { CYAN } else { TEXT }).on_hover_text("Chapters (C)");
                         self.chapters_button = b.rect;
                         if b.clicked() {
-                            self.chapters_open = !self.chapters_open;
-                            self.studio_open = false;
+                            let open = !self.chapters_open;
+                            self.close_panels();
+                            self.chapters_open = open;
                         }
                     }
                     rt.add_space(6.0);
                     self.volume(&mut rt);
-                    if (self.s.speed - 1.0).abs() > 0.01 {
-                        rt.label(egui::RichText::new(format!("{:.2}×", self.s.speed)).font(theme::bold(13.0)).color(CYAN));
-                    }
+                    rt.add_space(4.0);
+                    self.speed_button(&mut rt);
                 });
             });
         });
@@ -854,6 +928,16 @@ impl VexelApp {
         if self.s.cache_time > self.s.time {
             let buf = Rect::from_min_max(pos2(x_of(self.s.time), track.top()), pos2(x_of(self.s.cache_time), track.bottom()));
             p.rect_filled(buf, CornerRadius::same(3), Color32::from_white_alpha(40));
+        }
+        // A-B loop: shaded span with end marks.
+        if let Some(a) = self.s.ab_a {
+            let (xa, xb) = (x_of(a), self.s.ab_b.map(x_of));
+            if let Some(xb) = xb {
+                p.rect_filled(Rect::from_min_max(pos2(xa, track.top() - 3.0), pos2(xb, track.bottom() + 3.0)), CornerRadius::same(3), CYAN.gamma_multiply(0.22));
+            }
+            for x in std::iter::once(xa).chain(xb) {
+                p.rect_filled(Rect::from_center_size(pos2(x, track.center().y), vec2(3.0, thick + 10.0)), CornerRadius::same(1), CYAN);
+            }
         }
         let shown = self.seek_drag.unwrap_or(self.s.time);
         let filled = Rect::from_min_max(track.min, pos2(x_of(shown), track.bottom()));

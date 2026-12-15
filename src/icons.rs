@@ -27,6 +27,7 @@ pub enum Icon {
     FolderPlus,
     Chapters,
     Subtitles,
+    Camera,
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -143,6 +144,12 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
             p.line_segment([at(0.49, 0.44), at(0.49, 0.68)], stroke);
             p.line_segment([at(0.37, 0.56), at(0.61, 0.56)], stroke);
+        }
+        Icon::Camera => {
+            let body = Rect::from_min_max(at(0.14, 0.32), at(0.86, 0.78));
+            p.rect_stroke(body, CornerRadius::same((s * 0.08) as u8), stroke, StrokeKind::Middle);
+            p.add(Shape::line(vec![at(0.34, 0.32), at(0.4, 0.22), at(0.6, 0.22), at(0.66, 0.32)], stroke));
+            p.circle_stroke(at(0.5, 0.55), s * 0.13, stroke);
         }
         Icon::Subtitles => {
             let body = Rect::from_min_max(at(0.14, 0.24), at(0.86, 0.76));

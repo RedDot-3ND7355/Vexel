@@ -25,7 +25,7 @@ const EVENT_SHUTDOWN: c_int = 1;
 const EVENT_START_FILE: c_int = 6;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
-const EVENT_COMMAND_REPLY: c_int = 10;
+const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_VIDEO_RECONFIG: c_int = 17;
 const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -172,6 +172,9 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("demuxer-cache-time", FORMAT_DOUBLE),
     ("sub-delay", FORMAT_DOUBLE),
     ("audio-delay", FORMAT_DOUBLE),
+    ("ab-loop-a", FORMAT_DOUBLE),
+    ("ab-loop-b", FORMAT_DOUBLE),
+    ("loop-file", FORMAT_STRING),
 ];
 
 fn cstr(s: &str) -> CString {
