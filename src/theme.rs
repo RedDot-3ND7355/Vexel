@@ -1,0 +1,125 @@
+//! Vexel's look: near-black stage, frosted-glass floating bars, violet → cyan accents.
+
+use eframe::egui::{self, Color32, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Stroke, TextStyle, pos2};
+
+pub const BG: Color32 = Color32::from_rgb(6, 7, 12);
+pub const TEXT: Color32 = Color32::from_rgb(238, 241, 250);
+pub const DIM: Color32 = Color32::from_rgb(154, 163, 184);
+pub const MUTED: Color32 = Color32::from_rgb(104, 112, 137);
+pub const VIOLET: Color32 = Color32::from_rgb(140, 92, 255);
+pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
+pub const RED: Color32 = Color32::from_rgb(255, 84, 112);
+pub const AMBER: Color32 = Color32::from_rgb(255, 184, 48);
+
+/// Frosted glass panel fill and its hairline edge.
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(11, 13, 22, 214);
+pub const GLASS_EDGE: Color32 = Color32::from_rgba_premultiplied(40, 44, 62, 90);
+pub const HOVER: Color32 = Color32::from_rgba_premultiplied(30, 30, 34, 30);
+
+pub fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+pub fn font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, semibold())
+}
+
+/// Segoe UI (+ Semibold) from the system, falling back to egui's bundled font.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
+    let mut load = |name: &str, file: &str| -> bool {
+        match std::fs::read(format!("{dir}{file}")) {
+            Ok(bytes) => {
+                fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let regular = load("segoe", "segoeui.ttf");
+    let semi = load("segoe-semibold", "seguisb.ttf");
+    let symbols = load("segoe-symbol", "seguisym.ttf");
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    if regular {
+        prop.insert(0, "segoe".into());
+    }
+    if symbols {
+        prop.push("segoe-symbol".into());
+    }
+    let mut semi_family: Vec<String> = Vec::new();
+    if semi {
+        semi_family.push("segoe-semibold".into());
+    }
+    semi_family.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+    fonts.families.insert(semibold(), semi_family);
+    ctx.set_fonts(fonts);
+}
+
+pub fn apply(ctx: &egui::Context) {
+    install_fonts(ctx);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = GLASS;
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = VIOLET.gamma_multiply(0.6);
+    v.widgets.hovered.bg_fill = HOVER;
+    v.widgets.hovered.weak_bg_fill = HOVER;
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(120) };
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.text_styles.insert(TextStyle::Body, font(14.5));
+        s.text_styles.insert(TextStyle::Button, font(14.0));
+        s.text_styles.insert(TextStyle::Small, font(12.0));
+        s.text_styles.insert(TextStyle::Heading, bold(22.0));
+        s.interaction.tooltip_delay = 0.35;
+    });
+}
+
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+}
+
+/// Horizontal violet → cyan bar with round caps. `span` is the full bar the gradient
+/// runs across, so a partly filled bar keeps the same colours at each position.
+pub fn gradient_bar(p: &Painter, rect: Rect, span: Rect, alpha: f32) {
+    if rect.width() <= 0.0 {
+        return;
+    }
+    let at = |x: f32| lerp_color(VIOLET, CYAN, (x - span.left()) / span.width().max(1.0)).gamma_multiply(alpha);
+    let r = rect.height() / 2.0;
+    let inner = Rect::from_min_max(pos2((rect.left() + r).min(rect.right()), rect.top()), pos2((rect.right() - r).max(rect.left() + r).max(rect.left()), rect.bottom()));
+    let mut mesh = Mesh::default();
+    let (cl, cr) = (at(inner.left()), at(inner.right()));
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(inner.left_top(), cl);
+    mesh.colored_vertex(inner.right_top(), cr);
+    mesh.colored_vertex(inner.right_bottom(), cr);
+    mesh.colored_vertex(inner.left_bottom(), cl);
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
+    p.add(mesh);
+    p.circle_filled(pos2(inner.left(), rect.center().y), r, cl);
+    p.circle_filled(pos2(inner.right(), rect.center().y), r, cr);
+}
+
+/// Soft radial glow (stacked translucent circles; egui has no blur).
+pub fn glow(p: &Painter, center: Pos2, radius: f32, color: Color32, strength: f32) {
+    // Many faint layers: fewer, stronger ones show visible rings.
+    let steps = 48;
+    for i in 0..steps {
+        let t = i as f32 / steps as f32;
+        let r = radius * (1.0 - t);
+        p.circle_filled(center, r, color.gamma_multiply(strength * 0.022 * (0.3 + t)));
+    }
+}
+
+pub fn hairline() -> Stroke {
+    Stroke::new(1.0, GLASS_EDGE)
+}

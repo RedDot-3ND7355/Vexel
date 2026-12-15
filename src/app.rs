@@ -1,0 +1,818 @@
+//! The player window: video fills the whole frameless window; a floating top bar
+//! (title + window buttons) and a floating control capsule fade in on activity
+//! and get out of the way while you watch.
+
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Modifiers, Order, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, TextureHandle, Ui, Vec2, ViewportCommand, pos2, vec2,
+};
+use eframe::glow;
+
+use crate::icons::{self, Icon};
+use crate::mpv::{Event, Mpv, Renderer, Value};
+use crate::theme::{self, *};
+
+/// Seconds without input before the bars and cursor hide during playback.
+const HIDE_AFTER: f64 = 2.5;
+const MEDIA_EXTS: &[&str] = &[
+    "mkv", "mp4", "m4v", "webm", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "ogv", "3gp", "hevc", "mp3",
+    "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "alac", "ape",
+];
+
+#[derive(Default)]
+struct State {
+    time: f64,
+    duration: f64,
+    paused: bool,
+    volume: f64,
+    mute: bool,
+    title: String,
+    path: String,
+    idle: bool,
+    eof: bool,
+    buffering: bool,
+    seeking: bool,
+    loading: bool,
+    speed: f64,
+    width: f64,
+    cache_time: f64,
+    chapters: Vec<(f64, String)>,
+}
+
+pub struct VexelApp {
+    mpv: Option<Mpv>,
+    error: Option<String>,
+    renderer: Option<Renderer>,
+    gl: Option<std::sync::Arc<glow::Context>>,
+    s: State,
+    logo: Option<TextureHandle>,
+    last_input: f64,
+    last_pointer: Option<Pos2>,
+    /// Timeline position while dragging (seconds), and when we last sent a seek.
+    seek_drag: Option<f64>,
+    last_drag_seek: f64,
+    osd: Option<(String, f64)>,
+    on_top: bool,
+    show_remaining: bool,
+    chapters_dirty: bool,
+    window_title: String,
+    /// File from the command line, opened once the video renderer exists (mpv disables
+    /// video for a file that starts before there's a render context).
+    pending_open: Option<String>,
+}
+
+fn fmt_time(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    let (h, m, s) = (t / 3600, (t / 60) % 60, t % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+impl VexelApp {
+    /// `mpv_opts`: `--mpv-<option>=<value>` pass-throughs from the command line (applied before the file loads).
+    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<String>, mpv_opts: Vec<(String, String)>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let (mpv, error) = match Mpv::new(&cc.egui_ctx) {
+            Ok(m) => (Some(m), None),
+            Err(e) => (None, Some(e)),
+        };
+        let app = VexelApp {
+            mpv,
+            error,
+            renderer: None,
+            gl: cc.gl.clone(),
+            s: State { idle: true, volume: 100.0, speed: 1.0, ..Default::default() },
+            logo: None,
+            last_input: 0.0,
+            last_pointer: None,
+            seek_drag: None,
+            last_drag_seek: 0.0,
+            osd: None,
+            on_top: false,
+            show_remaining: false,
+            chapters_dirty: false,
+            window_title: String::new(),
+            pending_open: file,
+        };
+        if let Some(m) = &app.mpv {
+            for (k, v) in &mpv_opts {
+                m.set(k, v);
+            }
+        }
+        app
+    }
+
+    fn open(&mut self, path: &str) {
+        if let Some(m) = &self.mpv {
+            if let Err(e) = m.command(&["loadfile", path]) {
+                self.toast(format!("Couldn't open: {e}"));
+            } else {
+                self.s.loading = true;
+            }
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        let picked = rfd::FileDialog::new().set_title("Open media").add_filter("Media", MEDIA_EXTS).add_filter("All files", &["*"]).pick_file();
+        if let Some(p) = picked {
+            self.open(&p.to_string_lossy());
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.osd = Some((text.into(), 0.0));
+    }
+
+    fn cmd(&self, args: &[&str]) {
+        if let Some(m) = &self.mpv {
+            let _ = m.command(args);
+        }
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        if let Some(m) = &self.mpv {
+            m.set(name, value);
+        }
+    }
+
+    fn pump_events(&mut self) {
+        let Some(m) = &self.mpv else { return };
+        let mut toast = None;
+        for ev in m.events() {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("VEXEL_DEBUG").is_some() {
+                eprintln!("[mpv] {ev:?}");
+            }
+            match ev {
+                Event::StartFile => {
+                    self.s.loading = true;
+                    self.s.chapters.clear();
+                }
+                Event::FileLoaded => self.s.loading = false,
+                Event::EndFile { error: Some(e), .. } => {
+                    self.s.loading = false;
+                    toast = Some(format!("Couldn't play this file: {e}"));
+                }
+                Event::EndFile { .. } | Event::VideoReconfig | Event::Shutdown => {}
+                Event::Property(name, v) => {
+                    let num = |v: &Value| if let Value::Num(n) = v { *n } else { 0.0 };
+                    let flag = |v: &Value| matches!(v, Value::Flag(true));
+                    match name {
+                        "time-pos" => self.s.time = num(&v),
+                        "duration" => self.s.duration = num(&v),
+                        "pause" => self.s.paused = flag(&v),
+                        "volume" => self.s.volume = num(&v),
+                        "mute" => self.s.mute = flag(&v),
+                        "media-title" => self.s.title = if let Value::Str(t) = v { t } else { String::new() },
+                        "path" => self.s.path = if let Value::Str(t) = v { t } else { String::new() },
+                        "idle-active" => self.s.idle = flag(&v),
+                        "eof-reached" => self.s.eof = flag(&v),
+                        "paused-for-cache" => self.s.buffering = flag(&v),
+                        "seeking" => self.s.seeking = flag(&v),
+                        "speed" => self.s.speed = num(&v),
+                        "width" => self.s.width = num(&v),
+                        "demuxer-cache-time" => self.s.cache_time = num(&v),
+                        "chapter-list" => self.chapters_dirty = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self.chapters_dirty {
+            self.chapters_dirty = false;
+            let n = m.get_f64("chapter-list/count").unwrap_or(0.0) as usize;
+            self.s.chapters = (0..n)
+                .filter_map(|i| Some((m.get_f64(&format!("chapter-list/{i}/time"))?, m.get_str(&format!("chapter-list/{i}/title")).unwrap_or_default())))
+                .collect();
+        }
+        if let Some(t) = toast {
+            self.toast(t);
+        }
+    }
+
+    fn has_media(&self) -> bool {
+        !self.s.idle || self.s.loading
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.s.eof {
+            self.cmd(&["seek", "0", "absolute"]);
+            self.set("pause", "no");
+        } else {
+            self.cmd(&["cycle", "pause"]);
+        }
+    }
+
+    fn seek_by(&mut self, secs: f64) {
+        self.cmd(&["seek", &format!("{secs}"), "relative+exact"]);
+        let sign = if secs >= 0.0 { "+" } else { "−" };
+        self.toast(format!("{sign}{}s", secs.abs() as i64));
+    }
+
+    fn change_volume(&mut self, delta: f64) {
+        let v = (self.s.volume + delta).clamp(0.0, 150.0).round();
+        self.set("volume", &format!("{v}"));
+        if self.s.mute && delta > 0.0 {
+            self.set("mute", "no");
+        }
+        self.s.volume = v;
+        self.toast(format!("Volume {v:.0}%{}", if v > 100.0 { " · boost" } else { "" }));
+    }
+
+    fn toggle_fullscreen(&self, ctx: &egui::Context) {
+        let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fs));
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        let mut actions: Vec<fn(&mut VexelApp, &egui::Context)> = Vec::new();
+        ctx.input_mut(|i| {
+            let none = Modifiers::NONE;
+            let mut on = |m: Modifiers, k: Key, f: fn(&mut VexelApp, &egui::Context)| {
+                if i.consume_key(m, k) {
+                    actions.push(f);
+                }
+            };
+            on(none, Key::Space, |a, _| a.toggle_pause());
+            on(none, Key::K, |a, _| a.toggle_pause());
+            on(none, Key::ArrowLeft, |a, _| a.seek_by(-5.0));
+            on(none, Key::ArrowRight, |a, _| a.seek_by(5.0));
+            on(none, Key::J, |a, _| a.seek_by(-10.0));
+            on(none, Key::L, |a, _| a.seek_by(10.0));
+            on(Modifiers::SHIFT, Key::ArrowLeft, |a, _| a.seek_by(-60.0));
+            on(Modifiers::SHIFT, Key::ArrowRight, |a, _| a.seek_by(60.0));
+            on(none, Key::ArrowUp, |a, _| a.change_volume(5.0));
+            on(none, Key::ArrowDown, |a, _| a.change_volume(-5.0));
+            on(none, Key::M, |a, _| {
+                a.cmd(&["cycle", "mute"]);
+                let now = !a.s.mute;
+                a.toast(if now { "Muted" } else { "Sound on" });
+            });
+            on(none, Key::F, |a, c| a.toggle_fullscreen(c));
+            on(none, Key::Enter, |a, c| a.toggle_fullscreen(c));
+            on(none, Key::Escape, |_, c| c.send_viewport_cmd(ViewportCommand::Fullscreen(false)));
+            on(none, Key::O, |a, _| a.open_dialog());
+            on(Modifiers::COMMAND, Key::O, |a, _| a.open_dialog());
+        });
+        for f in actions {
+            f(self, ctx);
+        }
+    }
+
+    // ───────────────────────────── Frame ─────────────────────────────
+
+    fn frame(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.ensure_renderer(&ctx, frame);
+        if self.renderer.is_some() || self.error.is_some() {
+            if let Some(f) = self.pending_open.take() {
+                self.open(&f);
+            }
+        }
+        self.pump_events();
+        let screen = ctx.content_rect();
+        let now = ctx.input(|i| i.time);
+
+        // Window title follows the media.
+        let title = if self.has_media() && !self.s.title.is_empty() { format!("{} — Vexel", self.s.title) } else { "Vexel".into() };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+
+        // Activity: any pointer movement, click or key shows the bars again.
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let active = ctx.input(|i| i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::MouseWheel { .. })));
+        if pointer != self.last_pointer || active {
+            self.last_input = now;
+            self.last_pointer = pointer;
+        }
+
+        self.keyboard(&ctx);
+        self.drop_files(&ctx);
+
+        // Bars' geometry (also used for hit-testing before they're drawn).
+        let top_rect = Rect::from_min_size(screen.min + vec2(12.0, 10.0), vec2(screen.width() - 24.0, 46.0));
+        let bar_w = (screen.width() - 32.0).min(1040.0);
+        let bottom_rect = Rect::from_min_size(pos2(screen.center().x - bar_w / 2.0, screen.bottom() - 16.0 - 96.0), vec2(bar_w, 96.0));
+        let over_bars = pointer.is_some_and(|p| top_rect.expand(6.0).contains(p) || bottom_rect.expand(6.0).contains(p));
+
+        let idle_for = now - self.last_input;
+        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || idle_for < HIDE_AFTER;
+        let vis = ctx.animate_bool_with_time(Id::unique("vexel_bars"), show, 0.22);
+        if show && self.has_media() && !self.s.paused {
+            ctx.request_repaint_after(Duration::from_secs_f64((HIDE_AFTER - idle_for).max(0.05)));
+        }
+
+        // ── Stage ──
+        let painter = ui.painter().clone();
+        painter.rect_filled(screen, CornerRadius::ZERO, if self.has_media() { Color32::BLACK } else { BG });
+        if self.has_media() {
+            self.draw_video(&ctx, &painter, screen);
+        }
+
+        let stage = ui.interact(screen, ui.scope_id().with("stage"), Sense::click());
+        let resizing = self.resize_edges(&ctx, screen);
+        if !resizing && self.has_media() {
+            if stage.clicked() {
+                self.toggle_pause();
+            }
+            if stage.double_clicked() {
+                self.toggle_fullscreen(&ctx);
+            }
+            if stage.hovered() && !over_bars {
+                let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+                if wheel.abs() > 0.5 {
+                    self.change_volume((wheel / 12.0) as f64);
+                }
+            }
+        }
+        if !show && self.has_media() && !resizing {
+            ctx.set_cursor_icon(CursorIcon::None);
+        }
+
+        if let Some(e) = self.error.clone() {
+            self.error_screen(ui, screen, &e);
+        } else if !self.has_media() {
+            self.home(ui, screen);
+        }
+
+        if self.s.loading || self.s.buffering || (self.s.seeking && self.s.paused) {
+            spinner(&painter, screen.center(), 26.0, now as f32);
+            ctx.request_repaint();
+        }
+
+        if vis > 0.01 {
+            self.top_bar(&ctx, top_rect, vis);
+            if self.has_media() {
+                self.control_bar(&ctx, bottom_rect, vis);
+            }
+        }
+        self.draw_osd(&ctx, screen, now, vis);
+        self.drop_overlay(&ctx, screen);
+    }
+
+    fn ensure_renderer(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.renderer.is_some() || self.error.is_some() {
+            return;
+        }
+        let (Some(mpv), Some(gl)) = (&self.mpv, self.gl.clone()) else { return };
+        match Renderer::new(mpv, &gl, frame, ctx) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn draw_video(&mut self, ctx: &egui::Context, painter: &egui::Painter, screen: Rect) {
+        let Some(gl) = self.gl.clone() else { return };
+        let Some(r) = self.renderer.as_mut() else { return };
+        let ppp = ctx.pixels_per_point();
+        let size = [(screen.width() * ppp).round() as i32, (screen.height() * ppp).round() as i32];
+        r.render(&gl, size);
+        if self.s.width > 0.0 {
+            painter.image(r.texture_id, screen, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else if !self.s.loading {
+            // Audio only: a calm "now playing" card instead of a black void.
+            let c = screen.center();
+            theme::glow(painter, c, screen.height() * 0.45, VIOLET, 1.0);
+            theme::glow(painter, c + vec2(80.0, 40.0), screen.height() * 0.3, CYAN, 0.7);
+            let icon = Rect::from_center_size(c - vec2(0.0, 40.0), Vec2::splat(72.0));
+            icons::draw(painter, icon, Icon::Volume(2), TEXT);
+            painter.text(c + vec2(0.0, 30.0), Align2::CENTER_CENTER, &self.s.title, theme::bold(22.0), TEXT);
+        }
+    }
+
+    // ───────────────────────────── Window chrome ─────────────────────────────
+
+    /// Frameless window: resize from the edges. Returns true while the pointer is on an edge.
+    fn resize_edges(&self, ctx: &egui::Context, screen: Rect) -> bool {
+        let (max, fs) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+        if max || fs {
+            return false;
+        }
+        let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return false };
+        let m = 6.0;
+        let (l, r, t, b) = (p.x - screen.left() < m, screen.right() - p.x < m, p.y - screen.top() < m, screen.bottom() - p.y < m);
+        use egui::ResizeDirection as D;
+        let (dir, cursor) = match (l, r, t, b) {
+            (true, _, true, _) => (D::NorthWest, CursorIcon::ResizeNorthWest),
+            (_, true, true, _) => (D::NorthEast, CursorIcon::ResizeNorthEast),
+            (true, _, _, true) => (D::SouthWest, CursorIcon::ResizeSouthWest),
+            (_, true, _, true) => (D::SouthEast, CursorIcon::ResizeSouthEast),
+            (true, ..) => (D::West, CursorIcon::ResizeWest),
+            (_, true, ..) => (D::East, CursorIcon::ResizeEast),
+            (_, _, true, _) => (D::North, CursorIcon::ResizeNorth),
+            (_, _, _, true) => (D::South, CursorIcon::ResizeSouth),
+            _ => return false,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+        true
+    }
+
+    fn logo(&mut self, ctx: &egui::Context) -> TextureHandle {
+        self.logo
+            .get_or_insert_with(|| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], &crate::icon_art::icon_rgba(128));
+                ctx.load_texture("vexel-logo", img, egui::TextureOptions::LINEAR)
+            })
+            .clone()
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context, rect: Rect, vis: f32) {
+        let logo = self.logo(ctx);
+        let (maximized, fullscreen) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
+        let title = if self.has_media() && !self.s.title.is_empty() { self.s.title.clone() } else { String::new() };
+        let mut close = false;
+        egui::Area::new(Id::unique("vexel_top")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            ui.set_opacity(vis);
+            glass(ui, rect, 14, |ui| {
+                // Drag the window by the bar; double-click maximises.
+                let bg = ui.interact(rect, Id::unique("vexel_top_drag"), Sense::click_and_drag());
+                if bg.drag_started() && !fullscreen {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if bg.double_clicked() && !fullscreen {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.add(egui::Image::new(&logo).fit_to_exact_size(Vec2::splat(24.0)));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("VEXEL").font(theme::bold(14.0)).color(TEXT).extra_letter_spacing(2.5));
+                    if !title.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("·").color(MUTED));
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new(&title).font(theme::font(14.0)).color(DIM)).truncate().selectable(false));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if window_button(ui, Icon::Close, RED).clicked() {
+                            close = true;
+                        }
+                        if fullscreen {
+                            if window_button(ui, Icon::ExitFullscreen, TEXT).on_hover_text("Exit full screen (Esc)").clicked() {
+                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                            }
+                        } else {
+                            let icon = if maximized { Icon::Restore } else { Icon::Maximize };
+                            if window_button(ui, icon, TEXT).clicked() {
+                                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                            }
+                            if window_button(ui, Icon::Minimize, TEXT).clicked() {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        let pin_col = if self.on_top { CYAN } else { DIM };
+                        if window_button(ui, Icon::Pin, pin_col).on_hover_text(if self.on_top { "Stop keeping on top" } else { "Keep on top" }).clicked() {
+                            self.on_top = !self.on_top;
+                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
+                            self.toast(if self.on_top { "Kept on top" } else { "No longer on top" });
+                        }
+                        if window_button(ui, Icon::Open, DIM).on_hover_text("Open file (O)").clicked() {
+                            self.open_dialog();
+                        }
+                    });
+                });
+            });
+        });
+        if close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    // ───────────────────────────── Controls ─────────────────────────────
+
+    fn control_bar(&mut self, ctx: &egui::Context, rect: Rect, vis: f32) {
+        egui::Area::new(Id::unique("vexel_controls")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            ui.set_opacity(vis);
+            glass(ui, rect, 20, |ui| {
+                ui.vertical(|ui| {
+                    ui.add_space(2.0);
+                    self.timeline(ui);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icon_button(ui, Icon::Back10, 34.0, TEXT).on_hover_text("Back 10 s (J)").clicked() {
+                            self.seek_by(-10.0);
+                        }
+                        if play_button(ui, self.s.paused || self.s.eof).on_hover_text("Play / pause (Space)").clicked() {
+                            self.toggle_pause();
+                        }
+                        if icon_button(ui, Icon::Forward10, 34.0, TEXT).on_hover_text("Forward 10 s (L)").clicked() {
+                            self.seek_by(10.0);
+                        }
+                        ui.add_space(8.0);
+                        let shown = self.seek_drag.unwrap_or(self.s.time);
+                        let right = if self.show_remaining { format!("−{}", fmt_time(self.s.duration - shown)) } else { fmt_time(self.s.duration) };
+                        ui.label(egui::RichText::new(fmt_time(shown)).font(theme::bold(14.0)).color(TEXT));
+                        let r = ui.add(egui::Label::new(egui::RichText::new(format!("/  {right}")).font(theme::font(14.0)).color(DIM)).sense(Sense::click()));
+                        if r.on_hover_text("Show remaining / total").clicked() {
+                            self.show_remaining = !self.show_remaining;
+                        }
+                        if let Some((_, name)) = self.current_chapter().filter(|(_, n)| !n.is_empty()) {
+                            ui.add_space(8.0);
+                            ui.add(egui::Label::new(egui::RichText::new(name).font(theme::font(13.0)).color(MUTED)).truncate().selectable(false));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                            if icon_button(ui, if fs { Icon::ExitFullscreen } else { Icon::Fullscreen }, 34.0, TEXT).on_hover_text("Full screen (F)").clicked() {
+                                self.toggle_fullscreen(ctx);
+                            }
+                            ui.add_space(6.0);
+                            self.volume(ui);
+                            if (self.s.speed - 1.0).abs() > 0.01 {
+                                ui.label(egui::RichText::new(format!("{:.2}×", self.s.speed)).font(theme::bold(13.0)).color(CYAN));
+                            }
+                        });
+                    });
+                });
+            });
+        });
+    }
+
+    fn current_chapter(&self) -> Option<(f64, String)> {
+        self.s.chapters.iter().rev().find(|(t, _)| *t <= self.s.time + 0.25).cloned()
+    }
+
+    fn timeline(&mut self, ui: &mut Ui) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click_and_drag());
+        let p = ui.painter();
+        let dur = self.s.duration.max(0.001);
+        let hot = resp.hovered() || resp.dragged();
+        let thick = if hot { 6.0 } else { 4.0 };
+        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), thick));
+        let x_of = |t: f64| track.left() + (t / dur).clamp(0.0, 1.0) as f32 * track.width();
+        let t_of = |x: f32| ((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
+
+        p.rect_filled(track, CornerRadius::same(3), Color32::from_white_alpha(28));
+        // Buffered-ahead span (network streams / slow disks).
+        if self.s.cache_time > self.s.time {
+            let buf = Rect::from_min_max(pos2(x_of(self.s.time), track.top()), pos2(x_of(self.s.cache_time), track.bottom()));
+            p.rect_filled(buf, CornerRadius::same(3), Color32::from_white_alpha(40));
+        }
+        let shown = self.seek_drag.unwrap_or(self.s.time);
+        let filled = Rect::from_min_max(track.min, pos2(x_of(shown), track.bottom()));
+        theme::gradient_bar(p, filled, track, 1.0);
+        // Chapter marks: small gaps in the bar.
+        for (t, _) in &self.s.chapters {
+            if *t > 0.5 && *t < dur - 0.5 {
+                let x = x_of(*t);
+                p.rect_filled(Rect::from_center_size(pos2(x, track.center().y), vec2(2.0, thick + 2.0)), CornerRadius::ZERO, Color32::from_black_alpha(200));
+            }
+        }
+        if hot || self.seek_drag.is_some() {
+            let knob = pos2(x_of(shown), track.center().y);
+            p.circle_filled(knob, 7.0, TEXT);
+            p.circle_stroke(knob, 9.0, Stroke::new(2.0, CYAN.gamma_multiply(0.5)));
+        }
+
+        // Hover readout: time (and chapter) above the pointer.
+        if let Some(pos) = resp.hover_pos().or(resp.interact_pointer_pos()) {
+            let t = t_of(pos.x);
+            let chapter = self.s.chapters.iter().rev().find(|(ct, _)| *ct <= t).map(|(_, n)| n.clone()).filter(|n| !n.is_empty());
+            let label = match chapter {
+                Some(c) => format!("{}  ·  {c}", fmt_time(t)),
+                None => fmt_time(t),
+            };
+            let galley = ui.painter().layout_no_wrap(label, theme::bold(13.0), TEXT);
+            let size = galley.size() + vec2(18.0, 10.0);
+            let x = pos.x.clamp(rect.left() + size.x / 2.0, rect.right() - size.x / 2.0);
+            let bubble = Rect::from_center_size(pos2(x, rect.top() - 22.0), size);
+            let fg = ui.ctx().layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("vexel_seek_tip")));
+            fg.rect_filled(bubble, CornerRadius::same(8), Color32::from_rgba_premultiplied(14, 16, 26, 235));
+            fg.rect_stroke(bubble, CornerRadius::same(8), Stroke::new(1.0, VIOLET.gamma_multiply(0.6)), StrokeKind::Inside);
+            fg.galley(bubble.center() - galley.size() / 2.0, galley, TEXT);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        // Scrubbing: fast keyframe seeks while dragging, exact seek on release.
+        let now = ui.input(|i| i.time);
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.dragged() || resp.drag_started() {
+                let t = t_of(pos.x);
+                self.seek_drag = Some(t);
+                if now - self.last_drag_seek > 0.08 {
+                    self.last_drag_seek = now;
+                    self.cmd(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+                }
+            }
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            let t = resp.interact_pointer_pos().map(|p| t_of(p.x)).or(self.seek_drag);
+            if let Some(t) = t {
+                self.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                self.s.time = t;
+            }
+            self.seek_drag = None;
+        }
+    }
+
+    fn volume(&mut self, ui: &mut Ui) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(104.0, 28.0), Sense::click_and_drag());
+        let p = ui.painter();
+        let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 8.0, 4.0));
+        let frac = (self.s.volume / 150.0).clamp(0.0, 1.0) as f32;
+        p.rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(28));
+        // 100% mark: anything past it is boost.
+        let hundred = track.left() + track.width() * (100.0 / 150.0);
+        p.rect_filled(Rect::from_center_size(pos2(hundred, track.center().y), vec2(2.0, 8.0)), CornerRadius::ZERO, Color32::from_white_alpha(60));
+        let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * frac, track.bottom()));
+        let alpha = if self.s.mute { 0.35 } else { 1.0 };
+        theme::gradient_bar(p, fill, track, alpha);
+        if resp.hovered() || resp.dragged() {
+            p.circle_filled(pos2(fill.right(), track.center().y), 6.0, TEXT);
+        }
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.dragged() || resp.clicked() {
+                let v = (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * 150.0).round();
+                self.set("volume", &format!("{v}"));
+                self.s.volume = v as f64;
+                if self.s.mute {
+                    self.set("mute", "no");
+                }
+            }
+        }
+        let resp = resp.on_hover_text(format!("Volume {:.0}%  (scroll or ↑/↓)", self.s.volume));
+        let _ = resp;
+        let icon = if self.s.mute || self.s.volume < 0.5 {
+            Icon::Muted
+        } else {
+            Icon::Volume(if self.s.volume < 40.0 { 0 } else if self.s.volume < 90.0 { 1 } else { 2 })
+        };
+        if icon_button(ui, icon, 34.0, if self.s.volume > 100.0 && !self.s.mute { AMBER } else { TEXT }).on_hover_text("Mute (M)").clicked() {
+            self.cmd(&["cycle", "mute"]);
+        }
+    }
+
+    // ───────────────────────────── Screens & overlays ─────────────────────────────
+
+    fn home(&mut self, ui: &mut Ui, screen: Rect) {
+        let ctx = ui.ctx().clone();
+        let logo = self.logo(&ctx);
+        let p = ui.painter();
+        let c = screen.center() - vec2(0.0, 30.0);
+        theme::glow(p, c + vec2(-120.0, -40.0), 420.0, VIOLET, 1.0);
+        theme::glow(p, c + vec2(160.0, 60.0), 360.0, CYAN, 0.8);
+        p.image(logo.id(), Rect::from_center_size(c - vec2(0.0, 90.0), Vec2::splat(96.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let word = p.layout_no_wrap("V E X E L".into(), theme::bold(34.0), TEXT);
+        p.galley(c - vec2(word.size().x / 2.0, 20.0), word, TEXT);
+        p.text(c + vec2(0.0, 40.0), Align2::CENTER_CENTER, "Drop a video anywhere, or", theme::font(15.0), DIM);
+
+        let btn = Rect::from_center_size(c + vec2(0.0, 92.0), vec2(220.0, 48.0));
+        let resp = ui.interact(btn, Id::unique("vexel_open_btn"), Sense::click());
+        let hover = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.15);
+        theme::glow(p, btn.center(), 130.0 + hover * 30.0, VIOLET, 0.6 + hover * 0.6);
+        theme::gradient_bar(p, btn, btn, 1.0);
+        let label_rect = Rect::from_center_size(btn.center(), vec2(150.0, 22.0));
+        icons::draw(p, Rect::from_min_size(label_rect.left_top() + vec2(-6.0, 0.0), Vec2::splat(22.0)), Icon::Open, Color32::WHITE);
+        p.text(label_rect.center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, "Open media", theme::bold(16.0), Color32::WHITE);
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            self.open_dialog();
+        }
+        let hints = "Space play / pause   ·   ← → seek   ·   ↑ ↓ volume   ·   F full screen   ·   O open";
+        p.text(pos2(screen.center().x, screen.bottom() - 34.0), Align2::CENTER_CENTER, hints, theme::font(12.5), MUTED);
+    }
+
+    fn error_screen(&mut self, ui: &mut Ui, screen: Rect, e: &str) {
+        let p = ui.painter();
+        let c = screen.center();
+        p.text(c - vec2(0.0, 20.0), Align2::CENTER_CENTER, "Vexel can't start its video engine", theme::bold(22.0), TEXT);
+        p.text(c + vec2(0.0, 14.0), Align2::CENTER_CENTER, e, theme::font(14.0), RED);
+        p.text(c + vec2(0.0, 44.0), Align2::CENTER_CENTER, "libmpv-2.dll must sit next to vexel.exe.", theme::font(13.0), DIM);
+    }
+
+    fn draw_osd(&mut self, ctx: &egui::Context, screen: Rect, now: f64, bars: f32) {
+        let Some((text, start)) = self.osd.as_mut() else { return };
+        if *start == 0.0 {
+            *start = now;
+        }
+        let age = now - *start;
+        let life = 1.4;
+        if age > life {
+            self.osd = None;
+            return;
+        }
+        let alpha = if age < 0.12 { age / 0.12 } else if age > life - 0.35 { (life - age) / 0.35 } else { 1.0 } as f32;
+        let p = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("vexel_osd")));
+        let galley = p.layout_no_wrap(text.clone(), theme::bold(17.0), TEXT);
+        let size = galley.size() + vec2(32.0, 16.0);
+        let y = screen.top() + 10.0 + 46.0 * bars + 24.0 + size.y / 2.0;
+        let r = Rect::from_center_size(pos2(screen.center().x, y), size);
+        p.rect_filled(r, CornerRadius::same(12), GLASS.gamma_multiply(alpha));
+        p.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, VIOLET.gamma_multiply(0.5 * alpha)), StrokeKind::Inside);
+        p.galley(r.center() - galley.size() / 2.0, galley, TEXT.gamma_multiply(alpha));
+        ctx.request_repaint();
+    }
+
+    fn drop_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| Some(f.path().to_string_lossy().into_owned())).collect());
+        if let Some(first) = dropped.first() {
+            self.open(first);
+            for more in &dropped[1..] {
+                self.cmd(&["loadfile", more, "append"]);
+            }
+            if dropped.len() > 1 {
+                self.toast(format!("Queued {} more", dropped.len() - 1));
+            }
+        }
+    }
+
+    fn drop_overlay(&self, ctx: &egui::Context, screen: Rect) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let a = ctx.animate_bool_with_time(Id::unique("vexel_drop"), hovering, 0.15);
+        if a <= 0.01 {
+            return;
+        }
+        let p = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("vexel_drop_layer")));
+        p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha((150.0 * a) as u8));
+        let inner = screen.shrink(28.0);
+        p.rect_stroke(inner, CornerRadius::same(24), Stroke::new(2.0, CYAN.gamma_multiply(a)), StrokeKind::Inside);
+        p.text(inner.center(), Align2::CENTER_CENTER, "Drop to play", theme::bold(28.0), TEXT.gamma_multiply(a));
+    }
+}
+
+// ───────────────────────────── Widgets ─────────────────────────────
+
+/// Frosted glass capsule filling `rect`.
+fn glass(ui: &mut Ui, rect: Rect, radius: u8, add: impl FnOnce(&mut Ui)) {
+    ui.painter().rect_filled(rect.translate(vec2(0.0, 6.0)).expand(2.0), CornerRadius::same(radius + 2), Color32::from_black_alpha(70));
+    Frame::new()
+        .fill(GLASS)
+        .stroke(theme::hairline())
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.set_min_size(rect.size() - vec2(28.0, 12.0));
+            ui.set_max_size(rect.size() - vec2(28.0, 12.0));
+            add(ui);
+        });
+}
+
+fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    if hover > 0.0 {
+        ui.painter().circle_filled(rect.center(), size / 2.0, Color32::from_white_alpha((22.0 * hover) as u8));
+    }
+    icons::draw(ui.painter(), rect.shrink(size * 0.2), icon, color);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn window_button(ui: &mut Ui, icon: Icon, accent: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 30.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    if hover > 0.0 {
+        let fill = if accent == RED { RED.gamma_multiply(0.85 * hover) } else { Color32::from_white_alpha((20.0 * hover) as u8) };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    let color = if accent == RED { theme::lerp_color(DIM, Color32::WHITE, hover) } else { accent };
+    icons::draw(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), icon, color);
+    resp
+}
+
+fn play_button(ui: &mut Ui, paused: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    theme::glow(p, rect.center(), 34.0 + hover * 6.0, VIOLET, 0.7 + hover * 0.5);
+    // Gradient disc: a gradient bar as tall as it is wide is a circle with round caps.
+    theme::gradient_bar(p, Rect::from_center_size(rect.center(), vec2(44.0, 44.0)), rect, 1.0);
+    icons::draw(p, Rect::from_center_size(rect.center() + vec2(if paused { 1.5 } else { 0.0 }, 0.0), Vec2::splat(22.0)), if paused { Icon::Play } else { Icon::Pause }, Color32::WHITE);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn spinner(p: &egui::Painter, c: Pos2, r: f32, t: f32) {
+    let start = t * 5.0;
+    let n = 28;
+    for i in 0..n {
+        let k = i as f32 / n as f32;
+        let a0 = start + k * 4.4;
+        let a1 = start + (k + 1.0 / n as f32) * 4.4;
+        let col = theme::lerp_color(VIOLET, CYAN, k).gamma_multiply(0.25 + 0.75 * k);
+        p.line_segment([c + vec2(a0.cos(), a0.sin()) * r, c + vec2(a1.cos(), a1.sin()) * r], Stroke::new(3.5, col));
+    }
+}
+
+impl eframe::App for VexelApp {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.frame(ui, frame);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+
+    fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if let (Some(r), Some(gl)) = (self.renderer.take(), gl) {
+            r.destroy(gl);
+        }
+        self.mpv = None;
+    }
+}

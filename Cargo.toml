@@ -1,0 +1,23 @@
+[package]
+name = "vexel"
+version = "0.1.0"
+edition = "2024"
+description = "Vexel — a futuristic media player"
+
+[dependencies]
+# glow renderer: libmpv draws video through OpenGL straight into a texture egui shows.
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+# libmpv is loaded at runtime from libmpv-2.dll next to the exe (friendly error if missing).
+libloading = "0.8.9"
+# Native open-file dialog.
+rfd = "0.15.4"
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
