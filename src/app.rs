@@ -4,6 +4,7 @@
 
 mod chapters;
 mod home;
+mod settings;
 mod studio;
 mod tools;
 
@@ -21,8 +22,6 @@ use crate::mpv::{Event, Mpv, Renderer, Value};
 use crate::preview::Previews;
 use crate::theme::{self, *};
 
-/// Seconds without input before the bars and cursor hide during playback.
-const HIDE_AFTER: f64 = 2.5;
 /// Progress is written to the library this often while playing.
 const SAVE_EVERY: f64 = 5.0;
 /// "Where you left off" snapshot for Continue Watching, refreshed this often while playing.
@@ -69,7 +68,6 @@ pub struct VexelApp {
     last_drag_seek: f64,
     osd: Option<(String, f64)>,
     on_top: bool,
-    show_remaining: bool,
     chapters_dirty: bool,
     window_title: String,
     /// File from the command line, opened once the video renderer exists (mpv disables
@@ -117,6 +115,11 @@ pub struct VexelApp {
     hold_speed: Option<f64>,
     wheel_seek: f64,
     wheel_speed: f64,
+    settings_open: bool,
+    settings_page: settings::Page,
+    audio_devices: Vec<(String, String)>,
+    /// When "Clear history" was first clicked (a second click within 4 s confirms).
+    confirm_clear: f64,
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -147,7 +150,6 @@ impl VexelApp {
             last_drag_seek: 0.0,
             osd: None,
             on_top: false,
-            show_remaining: false,
             chapters_dirty: false,
             window_title: String::new(),
             pending_open: file,
@@ -183,10 +185,15 @@ impl VexelApp {
             hold_speed: None,
             wheel_seek: 0.0,
             wheel_speed: 0.0,
+            settings_open: false,
+            settings_page: settings::Page::default(),
+            audio_devices: Vec::new(),
+            confirm_clear: -10.0,
         };
         if let Some(m) = &app.mpv {
+            settings::apply(m, None, &app.lib.settings);
             if let Some(v) = app.lib.volume {
-                m.set("volume", &format!("{v}"));
+                m.set("volume", &format!("{}", v.min(app.lib.settings.volume_max)));
             }
             if app.lib.muted {
                 m.set("mute", "yes");
@@ -204,19 +211,26 @@ impl VexelApp {
             }
         }
         app.rescan();
+        #[cfg(debug_assertions)]
+        let mut app = app;
+        #[cfg(debug_assertions)]
+        if let Some(page) = std::env::var("VEXEL_SETTINGS").ok().and_then(|p| settings::Page::from_name(&p)) {
+            app.open_settings();
+            app.settings_page = page;
+        }
         app
     }
 
     /// Opens `path`, resuming where you left off last time.
     fn open(&mut self, path: &str) {
         self.leave_current();
-        let resume = self.lib.resume_point(path);
+        let resume = if self.lib.settings.resume { self.lib.resume_point(path) } else { None };
         let prefs = self.lib.prefs(path);
         let Some(m) = &self.mpv else { return };
         // Per-file options (reset by mpv when the file ends): resume point, remembered
         // tracks and delays. Always set, so nothing carries over from the previous file.
         let mut opts = vec![
-            format!("sid={}", prefs.sid.as_deref().unwrap_or("auto")),
+            format!("sid={}", prefs.sid.as_deref().unwrap_or(if self.lib.settings.subs_on { "auto" } else { "no" })),
             format!("aid={}", prefs.aid.as_deref().unwrap_or("auto")),
             format!("sub-delay={:.3}", prefs.sub_delay),
             format!("audio-delay={:.3}", prefs.audio_delay),
@@ -228,6 +242,7 @@ impl VexelApp {
         let result = m.command(&["loadfile", path, "replace", "-1", &opts.join(",")]).or_else(|_| m.command(&["loadfile", path]));
         match result {
             Ok(()) => {
+                self.settings_open = false;
                 self.pending_sub_file = prefs.sub_file.clone().filter(|f| std::path::Path::new(f).exists());
                 self.prefs = prefs;
                 self.prefs_for = path.to_string();
@@ -235,6 +250,9 @@ impl VexelApp {
                 self.s.path = path.to_string();
                 self.resumed = resume.map(|p| (p, 0.0));
                 self.last_snapshot = self.ctx.input(|i| i.time);
+                if self.lib.settings.fullscreen_on_play {
+                    self.ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                }
             }
             Err(e) => self.toast(format!("Couldn't open: {e}")),
         }
@@ -316,6 +334,7 @@ impl VexelApp {
         let mut shot_done = false;
         let mut time_moved = false;
         let was_paused = self.s.paused;
+        let was_eof = self.s.eof;
         let (old_vol, old_mute) = (self.s.volume, self.s.mute);
         for ev in m.events() {
             #[cfg(debug_assertions)]
@@ -436,6 +455,10 @@ impl VexelApp {
             self.lib.volume = Some(self.s.volume);
             self.lib.muted = self.s.mute;
         }
+        // "When a video ends: back to library" (a repeat or A-B loop never ends).
+        if self.s.eof && !was_eof && self.lib.settings.home_at_end && !self.s.loop_file && self.s.ab_b.is_none() && self.has_media() {
+            self.go_home();
+        }
     }
 
     fn has_media(&self) -> bool {
@@ -458,7 +481,7 @@ impl VexelApp {
     }
 
     fn change_volume(&mut self, delta: f64) {
-        let v = (self.s.volume + delta).clamp(0.0, 150.0).round();
+        let v = (self.s.volume + delta).clamp(0.0, self.lib.settings.volume_max).round();
         self.set("volume", &format!("{v}"));
         if self.s.mute && delta > 0.0 {
             self.set("mute", "no");
@@ -473,6 +496,12 @@ impl VexelApp {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+                self.settings_open = false;
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return; // typing in a text field (library search)
         }
@@ -492,8 +521,9 @@ impl VexelApp {
             on(Modifiers::SHIFT, Key::H, |a, _| a.nudge_delay(false, 0.1));
             on(none, Key::Space, |a, _| a.toggle_pause());
             on(none, Key::K, |a, _| a.toggle_pause());
-            on(none, Key::ArrowLeft, |a, _| a.seek_by(-5.0));
-            on(none, Key::ArrowRight, |a, _| a.seek_by(5.0));
+            on(Modifiers::COMMAND, Key::Comma, |a, _| a.open_settings());
+            on(none, Key::ArrowLeft, |a, _| a.seek_by(-a.lib.settings.seek_step));
+            on(none, Key::ArrowRight, |a, _| a.seek_by(a.lib.settings.seek_step));
             on(none, Key::J, |a, _| a.seek_by(-10.0));
             on(none, Key::L, |a, _| a.seek_by(10.0));
             on(none, Key::ArrowUp, |a, _| a.change_volume(5.0));
@@ -568,10 +598,11 @@ impl VexelApp {
         self.thumbs.poll(&ctx);
         self.previews.poll(&ctx);
         // Seek previews follow whatever video is open (local files only: no double streaming).
-        if self.has_media() && !self.s.loading && self.s.width > 0.0 && self.s.duration > 0.0 && self.preview_for != self.s.path && !self.s.path.contains("://") {
+        let previews = self.lib.settings.previews;
+        if previews && self.has_media() && !self.s.loading && self.s.width > 0.0 && self.s.duration > 0.0 && self.preview_for != self.s.path && !self.s.path.contains("://") {
             self.preview_for = self.s.path.clone();
             self.previews.open(&self.s.path, self.s.duration);
-        } else if !self.has_media() && !self.preview_for.is_empty() {
+        } else if (!self.has_media() || !previews) && !self.preview_for.is_empty() {
             self.preview_for.clear();
             self.previews.close();
         }
@@ -617,7 +648,8 @@ impl VexelApp {
         let over_bars = pointer.is_some_and(|p| top_rect.expand(6.0).contains(p) || bottom_rect.expand(6.0).contains(p));
 
         let idle_for = now - self.last_input;
-        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || self.chapters_open || self.studio_open || self.tools_open || idle_for < HIDE_AFTER;
+        let hide_after = self.lib.settings.hide_after;
+        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || self.chapters_open || self.studio_open || self.tools_open || self.settings_open || idle_for < hide_after;
         let vis = ctx.animate_bool_with_time(Id::unique("vexel_bars"), show, 0.22);
         // Subtitles step up above the control bar while it shows (mpv's 720p-scaled units).
         if self.has_media() {
@@ -628,7 +660,7 @@ impl VexelApp {
             }
         }
         if show && self.has_media() && !self.s.paused {
-            ctx.request_repaint_after(Duration::from_secs_f64((HIDE_AFTER - idle_for).max(0.05)));
+            ctx.request_repaint_after(Duration::from_secs_f64((hide_after - idle_for).max(0.05)));
         }
 
         // ── Stage ──
@@ -640,7 +672,7 @@ impl VexelApp {
 
         let stage = ui.interact(screen, ui.scope_id().with("stage"), Sense::click());
         let resizing = self.resize_edges(&ctx, screen);
-        if !resizing && self.has_media() {
+        if !resizing && self.has_media() && !self.settings_open {
             let held = self.hold_gesture(&stage, now);
             if stage.clicked() && !held {
                 if self.chapters_open || self.studio_open || self.tools_open {
@@ -681,16 +713,19 @@ impl VexelApp {
 
         if vis > 0.01 {
             self.top_bar(&ctx, top_rect, vis);
-            if self.has_media() {
+            if self.has_media() && !self.settings_open {
                 self.control_bar(&ctx, bottom_rect, vis);
                 self.chapters_panel(&ctx, bottom_rect, vis);
                 self.studio_panel(&ctx, bottom_rect, vis);
                 self.tools_panel(&ctx, bottom_rect, vis);
             }
         }
-        self.resume_chip(&ctx, bottom_rect, now);
+        self.settings_page(&ctx, screen);
+        if !self.settings_open {
+            self.resume_chip(&ctx, bottom_rect, now);
+            self.tools_overlays(&ctx, screen, bottom_rect, now);
+        }
         self.draw_osd(&ctx, screen, now, vis);
-        self.tools_overlays(&ctx, screen, bottom_rect, now);
         self.drop_overlay(&ctx, screen);
     }
 
@@ -769,6 +804,7 @@ impl VexelApp {
         let title = if self.has_media() && !self.s.title.is_empty() { self.s.title.clone() } else { String::new() };
         let mut close = false;
         let mut go_home = false;
+        let (mut open_settings, mut close_settings) = (false, false);
         egui::Area::new(Id::unique("vexel_top")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             ui.set_opacity(vis);
             glass(ui, rect, 14, |ui| {
@@ -810,6 +846,11 @@ impl VexelApp {
                             }
                         }
                         ui.add_space(6.0);
+                        let gear = if self.settings_open { CYAN } else { DIM };
+                        if window_button(ui, Icon::Settings, gear).on_hover_text("Settings (Ctrl+,)").clicked() {
+                            open_settings = !self.settings_open;
+                            close_settings = self.settings_open;
+                        }
                         let pin_col = if self.on_top { CYAN } else { DIM };
                         if window_button(ui, Icon::Pin, pin_col).on_hover_text(if self.on_top { "Stop keeping on top" } else { "Keep on top" }).clicked() {
                             self.on_top = !self.on_top;
@@ -830,7 +871,14 @@ impl VexelApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if go_home {
+            self.settings_open = false;
             self.go_home();
+        }
+        if open_settings {
+            self.open_settings();
+        }
+        if close_settings {
+            self.settings_open = false;
         }
     }
 
@@ -866,11 +914,11 @@ impl VexelApp {
                     let mut left = zone(ui, left_r, egui::Layout::left_to_right(egui::Align::Center));
                     left.spacing_mut().item_spacing.x = 6.0;
                     let shown = self.seek_drag.unwrap_or(self.s.time);
-                    let right = if self.show_remaining { format!("−{}", fmt_time(self.s.duration - shown)) } else { fmt_time(self.s.duration) };
+                    let right = if self.lib.settings.show_remaining { format!("−{}", fmt_time(self.s.duration - shown)) } else { fmt_time(self.s.duration) };
                     left.add(egui::Label::new(egui::RichText::new(fmt_time(shown)).font(theme::bold(17.0)).color(TEXT)).selectable(false));
                     let r = left.add(egui::Label::new(egui::RichText::new(format!("/  {right}")).font(theme::font(16.0)).color(DIM)).sense(Sense::click()).selectable(false));
                     if r.on_hover_text("Show remaining / total").on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        self.show_remaining = !self.show_remaining;
+                        self.lib.settings.show_remaining = !self.lib.settings.show_remaining;
                     }
                     if let Some((_, name)) = self.current_chapter().filter(|(_, n)| !n.is_empty()) {
                         left.add_space(8.0);
@@ -1030,11 +1078,14 @@ impl VexelApp {
         let (rect, resp) = ui.allocate_exact_size(vec2(104.0, 28.0), Sense::click_and_drag());
         let p = ui.painter();
         let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 8.0, 4.0));
-        let frac = (self.s.volume / 150.0).clamp(0.0, 1.0) as f32;
+        let vmax = self.lib.settings.volume_max;
+        let frac = (self.s.volume / vmax).clamp(0.0, 1.0) as f32;
         p.rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(28));
         // 100% mark: anything past it is boost.
-        let hundred = track.left() + track.width() * (100.0 / 150.0);
-        p.rect_filled(Rect::from_center_size(pos2(hundred, track.center().y), vec2(2.0, 8.0)), CornerRadius::ZERO, Color32::from_white_alpha(60));
+        let hundred = track.left() + track.width() * (100.0 / vmax) as f32;
+        if vmax > 100.0 {
+            p.rect_filled(Rect::from_center_size(pos2(hundred, track.center().y), vec2(2.0, 8.0)), CornerRadius::ZERO, Color32::from_white_alpha(60));
+        }
         let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * frac, track.bottom()));
         let alpha = if self.s.mute { 0.35 } else { 1.0 };
         theme::gradient_bar(p, fill, track, alpha);
@@ -1043,7 +1094,7 @@ impl VexelApp {
         }
         if let Some(pos) = resp.interact_pointer_pos() {
             if resp.dragged() || resp.clicked() {
-                let v = (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * 150.0).round();
+                let v = (((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * vmax).round();
                 self.set("volume", &format!("{v}"));
                 self.s.volume = v as f64;
                 if self.s.mute {

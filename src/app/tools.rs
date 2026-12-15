@@ -28,7 +28,7 @@ pub fn fmt_time_ms(t: f64) -> String {
 }
 
 /// The user's Pictures folder (follows OneDrive / moved libraries), + "Vexel".
-fn screenshot_dir() -> PathBuf {
+fn default_screenshot_dir() -> PathBuf {
     #[repr(C)]
     struct Guid(u32, u16, u16, [u8; 8]);
     const FOLDERID_PICTURES: Guid = Guid(0x33E2_8130, 0x4E1E, 0x4676, [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB]);
@@ -67,6 +67,11 @@ fn safe_name(s: &str) -> String {
 }
 
 impl VexelApp {
+    /// Where screenshots go: the folder picked in Settings, else Pictures\Vexel.
+    pub(super) fn shot_dir(&self) -> PathBuf {
+        self.lib.settings.shot_dir.as_ref().map(PathBuf::from).unwrap_or_else(default_screenshot_dir)
+    }
+
     pub(super) fn close_panels(&mut self) {
         self.chapters_open = false;
         self.studio_open = false;
@@ -153,7 +158,7 @@ impl VexelApp {
         if !self.has_media() || self.s.width <= 0.0 {
             return;
         }
-        let dir = screenshot_dir();
+        let dir = self.shot_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.toast(format!("Couldn't create {}: {e}", dir.display()));
             return;
@@ -161,10 +166,11 @@ impl VexelApp {
         let stamp = fmt_time_ms(self.s.time).replace(':', "-");
         let title = if self.s.title.is_empty() { crate::library::file_name(&self.s.path) } else { crate::library::clean_title(&self.s.title) };
         let base = format!("{} {stamp}", safe_name(&title));
-        let mut path = dir.join(format!("{base}.png"));
+        let ext = if self.lib.settings.shot_format == "jpg" { "jpg" } else { "png" };
+        let mut path = dir.join(format!("{base}.{ext}"));
         let mut n = 2;
         while path.exists() {
-            path = dir.join(format!("{base} ({n}).png"));
+            path = dir.join(format!("{base} ({n}).{ext}"));
             n += 1;
         }
         let file = path.to_string_lossy().into_owned();
@@ -391,7 +397,7 @@ impl VexelApp {
             }
         });
         if small_button(ui, Icon::Open, "Open screenshots folder").clicked() {
-            let dir = screenshot_dir();
+            let dir = self.shot_dir();
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
         }
@@ -431,6 +437,6 @@ mod tests {
         assert_eq!(fmt_speed(0.5), "0.5×");
         assert_eq!(fmt_time_ms(83.4567), "1:23.457");
         assert_eq!(safe_name("Movie: The \"Cut\"?"), "Movie  The  Cut");
-        assert!(screenshot_dir().ends_with("Vexel"));
+        assert!(default_screenshot_dir().ends_with("Vexel"));
     }
 }

@@ -34,11 +34,11 @@ fn home_override() -> Option<PathBuf> {
     std::env::var_os("VEXEL_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-fn data_dir() -> Option<PathBuf> {
+pub fn data_dir() -> Option<PathBuf> {
     home_override().or_else(|| std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Vexel")))
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub fn cache_dir() -> Option<PathBuf> {
     home_override().map(|h| h.join("thumbs")).or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Vexel").join("thumbs")))
 }
 
@@ -166,6 +166,70 @@ pub struct Library {
     /// Keep voices at their normal pitch when the speed changes.
     #[serde(default = "yes")]
     pub pitch_correction: bool,
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// Everything on the Settings page.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// mpv `hwdec`: "auto-safe" (GPU when it's safe), a specific API, or "no" (CPU).
+    pub hwdec: String,
+    pub resume: bool,
+    /// Return to the library when a video finishes (instead of resting on the last frame).
+    pub home_at_end: bool,
+    /// Seconds the ← / → keys skip.
+    pub seek_step: f64,
+    /// Seconds without input before the controls hide.
+    pub hide_after: f64,
+    pub show_remaining: bool,
+    pub fullscreen_on_play: bool,
+    /// Thumbnail previews when hovering the timeline.
+    pub previews: bool,
+    /// 0 fast, 1 balanced, 2 high.
+    pub quality: u8,
+    pub deband: bool,
+    /// "png" or "jpg".
+    pub shot_format: String,
+    pub shot_dir: Option<String>,
+    /// mpv `audio-device` name ("auto" = system default).
+    pub audio_device: String,
+    pub exclusive: bool,
+    pub volume_max: f64,
+    /// mpv `alang` / `slang` lists ("" = whatever the file prefers).
+    pub alang: String,
+    pub slang: String,
+    /// Turn subtitles on by themselves (otherwise only when you pick a track).
+    pub subs_on: bool,
+    /// Load "Movie.srt" next to "Movie.mkv" automatically.
+    pub sub_files: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            hwdec: "auto-safe".into(),
+            resume: true,
+            home_at_end: false,
+            seek_step: 5.0,
+            hide_after: 2.5,
+            show_remaining: false,
+            fullscreen_on_play: false,
+            previews: true,
+            quality: 1,
+            deband: false,
+            shot_format: "png".into(),
+            shot_dir: None,
+            audio_device: "auto".into(),
+            exclusive: false,
+            volume_max: 150.0,
+            alang: String::new(),
+            slang: String::new(),
+            subs_on: true,
+            sub_files: true,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -174,7 +238,7 @@ fn yes() -> bool {
 
 impl Default for Library {
     fn default() -> Self {
-        Library { entries: Vec::new(), folders: Vec::new(), volume: None, muted: false, sub_style: SubStyle::default(), audio_fx: AudioFx::default(), pitch_correction: true }
+        Library { entries: Vec::new(), folders: Vec::new(), volume: None, muted: false, sub_style: SubStyle::default(), audio_fx: AudioFx::default(), pitch_correction: true, settings: Settings::default() }
     }
 }
 

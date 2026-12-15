@@ -28,6 +28,7 @@ pub enum Icon {
     Chapters,
     Subtitles,
     Camera,
+    Settings,
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -150,6 +151,17 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.rect_stroke(body, CornerRadius::same((s * 0.08) as u8), stroke, StrokeKind::Middle);
             p.add(Shape::line(vec![at(0.34, 0.32), at(0.4, 0.22), at(0.6, 0.22), at(0.66, 0.32)], stroke));
             p.circle_stroke(at(0.5, 0.55), s * 0.13, stroke);
+        }
+        Icon::Settings => {
+            // Gear: a ring with eight teeth and a hub.
+            p.circle_stroke(c, s * 0.27, stroke);
+            p.circle_stroke(c, s * 0.1, stroke);
+            let tooth = Stroke::new(w * 1.9, color);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let (sin, cos) = a.sin_cos();
+                p.line_segment([pos2(c.x + cos * s * 0.29, c.y + sin * s * 0.29), pos2(c.x + cos * s * 0.39, c.y + sin * s * 0.39)], tooth);
+            }
         }
         Icon::Subtitles => {
             let body = Rect::from_min_max(at(0.14, 0.24), at(0.86, 0.76));
