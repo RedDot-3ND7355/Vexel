@@ -280,8 +280,9 @@ impl VexelApp {
     fn card(&mut self, ui: &mut Ui, rect: Rect, c: &CardInfo) -> CardAction {
         let thumb_rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width() * 9.0 / 16.0));
         let id = Id::unique(("vexel_card", c.section, c.path));
-        let resp = ui.interact(rect, id, Sense::click());
-        let hover = ui.ctx().animate_bool_with_time(id, resp.hovered(), 0.14);
+        let x_rect = Rect::from_center_size(thumb_rect.right_top() + vec2(-18.0, 18.0), Vec2::splat(26.0));
+        let (resp, xr, hover) = card_hits(ui, rect, x_rect, id, c.removable);
+        let x_hot = xr.as_ref().is_some_and(|r| r.hovered());
         let p = ui.painter();
         let radius = CornerRadius::same(12);
 
@@ -330,22 +331,37 @@ impl VexelApp {
         p.galley(pos2(rect.left() + 2.0, thumb_rect.bottom() + 28.0), ui.fonts_mut(|f| f.layout_job(sub)), DIM);
 
         // Remove (×) in the corner on hover.
-        let mut remove = false;
-        if c.removable && hover > 0.01 {
-            let x = Rect::from_center_size(thumb_rect.right_top() + vec2(-18.0, 18.0), Vec2::splat(26.0));
-            let xr = ui.interact(x, id.with("x"), Sense::click()).on_hover_text("Remove from history");
-            p.circle_filled(x.center(), 13.0, Color32::from_black_alpha(if xr.hovered() { 230 } else { 160 }));
-            icons::draw(p, x.shrink(6.0), Icon::Close, TEXT.gamma_multiply(hover));
-            remove = xr.clicked();
-        }
-        if remove {
-            return CardAction::Remove;
+        if let Some(xr) = &xr {
+            if hover > 0.01 {
+                let fill = if x_hot { RED.gamma_multiply(0.9) } else { Color32::from_black_alpha(160) };
+                p.circle_filled(x_rect.center(), 13.0, fill.gamma_multiply(hover));
+                icons::draw(p, x_rect.shrink(6.0), Icon::Close, TEXT.gamma_multiply(hover));
+            }
+            if xr.clicked() {
+                return CardAction::Remove;
+            }
         }
         if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(c.path).clicked() {
             return CardAction::Open;
         }
         CardAction::None
     }
+}
+
+/// Card + remove (×) hit testing. The × is always registered (after the card, so it sits on
+/// top), and hovering it counts as hovering the card. Before, the × only existed while the card
+/// was hovered, so hovering the × un-hovered the card, the × vanished, and the two flickered
+/// back and forth — eating clicks.
+fn card_hits(ui: &mut Ui, rect: Rect, x_rect: Rect, id: Id, removable: bool) -> (egui::Response, Option<egui::Response>, f32) {
+    let resp = ui.interact(rect, id, Sense::click());
+    let xr = removable.then(|| {
+        ui.interact(x_rect, id.with("x"), Sense::click())
+            .on_hover_text("Remove from history")
+            .on_hover_cursor(CursorIcon::PointingHand)
+    });
+    let hot = resp.hovered() || xr.as_ref().is_some_and(|r| r.hovered());
+    let hover = ui.ctx().animate_bool_with_time(id, hot, 0.14);
+    (resp, xr, hover)
 }
 
 fn columns(width: f32, card_w: f32) -> usize {
@@ -399,4 +415,50 @@ fn search_box(ui: &mut Ui, text: &mut String) {
     icons::draw(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)), Icon::Search, DIM);
     let edit = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 4.0), pos2(rect.right() - 12.0, rect.bottom() - 4.0));
     ui.put(edit, egui::TextEdit::singleline(text).hint_text("Search your videos").frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one frame with `events`; returns (card clicked, × hovered, × clicked, hover amount).
+    fn frame(ctx: &egui::Context, t: f64, events: Vec<egui::Event>) -> (bool, bool, bool, f32) {
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(220.0, 172.0));
+        let x_rect = Rect::from_center_size(pos2(rect.right() - 18.0, rect.top() + 18.0), Vec2::splat(26.0));
+        let input = egui::RawInput {
+            time: Some(t),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = (false, false, false, 0.0);
+        let _ = ctx.run_ui(input, |ui| {
+            let (resp, xr, hover) = card_hits(ui, rect, x_rect, Id::unique("test_card"), true);
+            let xr = xr.unwrap();
+            out = (resp.clicked(), xr.hovered(), xr.clicked(), hover);
+        });
+        out
+    }
+
+    #[test]
+    fn remove_button_stays_hovered_and_clicks() {
+        let ctx = egui::Context::default();
+        let x = pos2(240.0 - 18.0, 20.0 + 18.0);
+        let mut t = 0.0;
+        frame(&ctx, t, vec![egui::Event::PointerMoved(x)]);
+        // Pointer rests on the ×: it must stay hovered and the card stays lit (no flicker).
+        for _ in 0..40 {
+            t += 1.0 / 60.0;
+            let (_, x_hot, _, hover) = frame(&ctx, t, vec![]);
+            assert!(x_hot, "× lost hover");
+            assert!(hover > 0.0, "card hover faded while on the ×");
+        }
+        let press = |pressed| egui::Event::PointerButton { pos: x, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        t += 1.0 / 60.0;
+        frame(&ctx, t, vec![press(true)]);
+        t += 1.0 / 60.0;
+        let (card_clicked, _, x_clicked, _) = frame(&ctx, t, vec![press(false)]);
+        assert!(x_clicked, "× click not registered");
+        assert!(!card_clicked, "click went through to the card (would open the video)");
+    }
 }
