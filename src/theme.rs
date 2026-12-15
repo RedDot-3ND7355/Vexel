@@ -1,6 +1,6 @@
 //! Vexel's look: near-black stage, frosted-glass floating bars, violet → cyan accents.
 
-use eframe::egui::{self, Color32, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Stroke, TextStyle, pos2};
+use eframe::egui::{self, Color32, FontFamily, FontId, Mesh, Painter, Pos2, Rect, Stroke, TextStyle, Vec2, pos2, vec2};
 
 pub const BG: Color32 = Color32::from_rgb(6, 7, 12);
 pub const TEXT: Color32 = Color32::from_rgb(238, 241, 250);
@@ -89,24 +89,48 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Horizontal violet → cyan bar with round caps. `span` is the full bar the gradient
 /// runs across, so a partly filled bar keeps the same colours at each position.
 pub fn gradient_bar(p: &Painter, rect: Rect, span: Rect, alpha: f32) {
-    if rect.width() <= 0.0 {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let at = |x: f32| lerp_color(VIOLET, CYAN, (x - span.left()) / span.width().max(1.0)).gamma_multiply(alpha);
-    let r = rect.height() / 2.0;
-    let inner = Rect::from_min_max(pos2((rect.left() + r).min(rect.right()), rect.top()), pos2((rect.right() - r).max(rect.left() + r).max(rect.left()), rect.bottom()));
+    // Colour is a linear function of position (left→right with a slight diagonal), so a
+    // triangle fan reproduces it exactly over the whole capsule, round ends included.
+    let tilt = 0.35;
+    let total = (span.width() + tilt * span.height()).max(1.0);
+    let at = |q: Pos2| {
+        let t = ((q.x - span.left()) + tilt * (q.y - span.top())) / total;
+        lerp_color(VIOLET, CYAN, t.clamp(0.0, 1.0)).gamma_multiply(alpha)
+    };
+    let r = (rect.height() / 2.0).min(rect.width() / 2.0);
+    let (lc, rc) = (pos2(rect.left() + r, rect.center().y), pos2(rect.right() - r, rect.center().y));
+    // Outline: right cap (top→bottom), then left cap (bottom→top); points + outward normals.
+    let seg = ((r * 0.9) as usize).clamp(8, 32);
+    let mut outline: Vec<(Pos2, Vec2)> = Vec::with_capacity(seg * 2 + 2);
+    for (c, a0) in [(rc, -std::f32::consts::FRAC_PI_2), (lc, std::f32::consts::FRAC_PI_2)] {
+        for i in 0..=seg {
+            let a = a0 + std::f32::consts::PI * i as f32 / seg as f32;
+            let n = vec2(a.cos(), a.sin());
+            outline.push((c + n * r, n));
+        }
+    }
     let mut mesh = Mesh::default();
-    let (cl, cr) = (at(inner.left()), at(inner.right()));
-    let i = mesh.vertices.len() as u32;
-    mesh.colored_vertex(inner.left_top(), cl);
-    mesh.colored_vertex(inner.right_top(), cr);
-    mesh.colored_vertex(inner.right_bottom(), cr);
-    mesh.colored_vertex(inner.left_bottom(), cl);
-    mesh.add_triangle(i, i + 1, i + 2);
-    mesh.add_triangle(i, i + 2, i + 3);
+    let feather = 0.6;
+    let center = rect.center();
+    mesh.colored_vertex(center, at(center));
+    for (q, n) in &outline {
+        let inner = *q - *n * feather;
+        mesh.colored_vertex(inner, at(inner));
+        mesh.colored_vertex(*q + *n * feather, Color32::TRANSPARENT);
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (ii, io, ji, jo) = (1 + 2 * i, 2 + 2 * i, 1 + 2 * j, 2 + 2 * j);
+        mesh.add_triangle(0, ii, ji);
+        // Anti-aliased rim.
+        mesh.add_triangle(ii, io, jo);
+        mesh.add_triangle(ii, jo, ji);
+    }
     p.add(mesh);
-    p.circle_filled(pos2(inner.left(), rect.center().y), r, cl);
-    p.circle_filled(pos2(inner.right(), rect.center().y), r, cr);
 }
 
 /// Soft radial glow (stacked translucent circles; egui has no blur).

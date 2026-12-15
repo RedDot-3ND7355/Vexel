@@ -21,6 +21,11 @@ pub enum Icon {
     Restore,
     Pin,
     Open,
+    Home,
+    Film,
+    Search,
+    FolderPlus,
+    Chapters,
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -110,6 +115,39 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.add(Shape::convex_polygon(vec![at(0.36, 0.18), at(0.64, 0.18), at(0.6, 0.26), at(0.4, 0.26)], color, Stroke::NONE));
             p.add(Shape::convex_polygon(vec![at(0.42, 0.26), at(0.58, 0.26), at(0.66, 0.56), at(0.34, 0.56)], color, Stroke::NONE));
             p.line_segment([at(0.5, 0.56), at(0.5, 0.84)], stroke);
+        }
+        Icon::Home => {
+            p.add(Shape::line(vec![at(0.16, 0.5), at(0.5, 0.2), at(0.84, 0.5)], stroke));
+            p.add(Shape::line(vec![at(0.26, 0.42), at(0.26, 0.8), at(0.74, 0.8), at(0.74, 0.42)], stroke));
+            p.add(Shape::line(vec![at(0.43, 0.8), at(0.43, 0.6), at(0.57, 0.6), at(0.57, 0.8)], stroke));
+        }
+        Icon::Film => {
+            let body = Rect::from_min_max(at(0.18, 0.24), at(0.82, 0.76));
+            p.rect_stroke(body, CornerRadius::same((s * 0.06) as u8), stroke, StrokeKind::Middle);
+            for x in [0.29, 0.71] {
+                for y in [0.34, 0.5, 0.66] {
+                    p.circle_filled(at(x, y), s * 0.035, color);
+                }
+            }
+            p.add(Shape::convex_polygon(vec![at(0.44, 0.39), at(0.6, 0.5), at(0.44, 0.61)], color, Stroke::NONE));
+        }
+        Icon::Search => {
+            p.circle_stroke(at(0.44, 0.44), s * 0.22, stroke);
+            p.line_segment([at(0.6, 0.6), at(0.8, 0.8)], stroke);
+        }
+        Icon::FolderPlus => {
+            p.add(Shape::line(
+                vec![at(0.12, 0.76), at(0.12, 0.26), at(0.38, 0.26), at(0.45, 0.34), at(0.86, 0.34), at(0.86, 0.76), at(0.12, 0.76)],
+                stroke,
+            ));
+            p.line_segment([at(0.49, 0.44), at(0.49, 0.68)], stroke);
+            p.line_segment([at(0.37, 0.56), at(0.61, 0.56)], stroke);
+        }
+        Icon::Chapters => {
+            for y in [0.3, 0.5, 0.7] {
+                p.circle_filled(at(0.22, y), s * 0.045, color);
+                p.line_segment([at(0.36, y), at(0.8, y)], stroke);
+            }
         }
         Icon::Open => {
             p.add(Shape::line(

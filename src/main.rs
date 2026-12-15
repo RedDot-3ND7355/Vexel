@@ -5,14 +5,20 @@
 mod app;
 mod icon_art;
 mod icons;
+mod library;
 mod mpv;
+mod preview;
 mod theme;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
     // First non-flag argument is a file to play (Explorer "Open with", drag onto the exe).
-    let file = std::env::args().skip(1).find(|a| !a.starts_with("--"));
+    // Absolute, so history / Continue Watching still find it from anywhere later.
+    let file = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(|a| {
+        let p = std::path::Path::new(&a);
+        if p.exists() { std::path::absolute(p).map(|p| p.to_string_lossy().into_owned()).unwrap_or(a) } else { a }
+    });
     // `--mpv-<option>=<value>`: pass an option straight to the engine (e.g. --mpv-start=90).
     let mpv_opts: Vec<(String, String)> = std::env::args()
         .filter_map(|a| a.strip_prefix("--mpv-").and_then(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())))

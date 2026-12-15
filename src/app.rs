@@ -2,6 +2,9 @@
 //! (title + window buttons) and a floating control capsule fade in on activity
 //! and get out of the way while you watch.
 
+mod chapters;
+mod home;
+
 use std::time::Duration;
 
 use eframe::egui::{
@@ -11,15 +14,19 @@ use eframe::egui::{
 use eframe::glow;
 
 use crate::icons::{self, Icon};
+use crate::library::{self, Library, SharedScan, Thumbs};
 use crate::mpv::{Event, Mpv, Renderer, Value};
+use crate::preview::Previews;
 use crate::theme::{self, *};
 
 /// Seconds without input before the bars and cursor hide during playback.
 const HIDE_AFTER: f64 = 2.5;
-const MEDIA_EXTS: &[&str] = &[
-    "mkv", "mp4", "m4v", "webm", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "ogv", "3gp", "hevc", "mp3",
-    "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "alac", "ape",
-];
+/// Progress is written to the library this often while playing.
+const SAVE_EVERY: f64 = 5.0;
+/// "Where you left off" snapshot for Continue Watching, refreshed this often while playing.
+const SNAPSHOT_EVERY: f64 = 90.0;
+/// Async command id for Continue Watching snapshots.
+const SNAPSHOT_REPLY: u64 = 1;
 
 #[derive(Default)]
 struct State {
@@ -61,6 +68,22 @@ pub struct VexelApp {
     /// File from the command line, opened once the video renderer exists (mpv disables
     /// video for a file that starts before there's a render context).
     pending_open: Option<String>,
+    ctx: egui::Context,
+    lib: Library,
+    thumbs: Thumbs,
+    scan: SharedScan,
+    search: String,
+    last_save: f64,
+    last_snapshot: f64,
+    /// Position we resumed at, and when the "Start over" chip appeared (0 = not yet shown).
+    resumed: Option<(f64, f64)>,
+    previews: Previews,
+    /// Path the preview engine has loaded ("" = none).
+    preview_for: String,
+    chapters_open: bool,
+    chapters_button: Rect,
+    /// File whose resume snapshot is being written in the background.
+    snapshot_for: Option<String>,
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -77,6 +100,7 @@ impl VexelApp {
             Ok(m) => (Some(m), None),
             Err(e) => (None, Some(e)),
         };
+        let lib = Library::load();
         let app = VexelApp {
             mpv,
             error,
@@ -94,27 +118,101 @@ impl VexelApp {
             chapters_dirty: false,
             window_title: String::new(),
             pending_open: file,
+            ctx: cc.egui_ctx.clone(),
+            thumbs: Thumbs::new(&cc.egui_ctx),
+            scan: SharedScan::default(),
+            lib,
+            search: String::new(),
+            last_save: 0.0,
+            last_snapshot: 0.0,
+            resumed: None,
+            previews: Previews::new(&cc.egui_ctx),
+            preview_for: String::new(),
+            chapters_open: false,
+            chapters_button: Rect::NOTHING,
+            snapshot_for: None,
         };
         if let Some(m) = &app.mpv {
+            if let Some(v) = app.lib.volume {
+                m.set("volume", &format!("{v}"));
+            }
+            if app.lib.muted {
+                m.set("mute", "yes");
+            }
             for (k, v) in &mpv_opts {
                 m.set(k, v);
             }
         }
+        app.rescan();
         app
     }
 
+    /// Opens `path`, resuming where you left off last time.
     fn open(&mut self, path: &str) {
-        if let Some(m) = &self.mpv {
-            if let Err(e) = m.command(&["loadfile", path]) {
-                self.toast(format!("Couldn't open: {e}"));
-            } else {
+        self.leave_current();
+        let resume = self.lib.resume_point(path);
+        let Some(m) = &self.mpv else { return };
+        let result = match resume {
+            // loadfile <url> <flags> <index> <per-file options>
+            Some(pos) => m.command(&["loadfile", path, "replace", "-1", &format!("start={pos:.3}")]),
+            None => m.command(&["loadfile", path]),
+        };
+        match result {
+            Ok(()) => {
                 self.s.loading = true;
+                self.s.path = path.to_string();
+                self.resumed = resume.map(|p| (p, 0.0));
+                self.last_snapshot = self.ctx.input(|i| i.time);
             }
+            Err(e) => self.toast(format!("Couldn't open: {e}")),
         }
     }
 
+    /// Saves progress (and a "where you stopped" snapshot) for the file that's playing.
+    fn leave_current(&mut self) {
+        self.leave_current_with(false);
+    }
+
+    /// `wait`: write the snapshot before returning (on exit, when mpv is about to go away).
+    fn leave_current_with(&mut self, wait: bool) {
+        if self.s.path.is_empty() || self.s.idle || self.s.duration <= 0.0 {
+            return;
+        }
+        self.snapshot(wait);
+        let pos = if self.s.eof { self.s.duration } else { self.s.time };
+        self.lib.record(&self.s.path.clone(), &self.s.title.clone(), self.s.duration, pos);
+        self.lib.save();
+    }
+
+    /// Screenshot of the current frame for the Continue Watching card. Encoding a 4K
+    /// frame takes a while, so it runs on mpv's side; the card refreshes on its reply.
+    fn snapshot(&mut self, wait: bool) {
+        if self.s.width <= 0.0 || self.s.path.is_empty() {
+            return;
+        }
+        let (Some(out), Some(m)) = (library::thumb_path(&self.s.path, true), &self.mpv) else { return };
+        if let Some(dir) = out.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = out.to_string_lossy().into_owned();
+        if wait {
+            let _ = m.command(&["screenshot-to-file", &file, "video"]);
+        } else if m.command_async(SNAPSHOT_REPLY, &["screenshot-to-file", &file, "video"]).is_ok() {
+            self.snapshot_for = Some(self.s.path.clone());
+        }
+    }
+
+    /// Back to the library.
+    fn go_home(&mut self) {
+        self.leave_current();
+        self.cmd(&["stop"]);
+        self.resumed = None;
+    }
+
     fn open_dialog(&mut self) {
-        let picked = rfd::FileDialog::new().set_title("Open media").add_filter("Media", MEDIA_EXTS).add_filter("All files", &["*"]).pick_file();
+        let mut exts: Vec<&str> = library::VIDEO_EXTS.to_vec();
+        exts.extend_from_slice(library::AUDIO_EXTS);
+        let picked = rfd::FileDialog::new().set_title("Open media").add_filter("Media", &exts).add_filter("All files", &["*"]).pick_file();
         if let Some(p) = picked {
             self.open(&p.to_string_lossy());
         }
@@ -139,6 +237,9 @@ impl VexelApp {
     fn pump_events(&mut self) {
         let Some(m) = &self.mpv else { return };
         let mut toast = None;
+        let mut snapshot_done = false;
+        let was_paused = self.s.paused;
+        let (old_vol, old_mute) = (self.s.volume, self.s.mute);
         for ev in m.events() {
             #[cfg(debug_assertions)]
             if std::env::var_os("VEXEL_DEBUG").is_some() {
@@ -146,15 +247,24 @@ impl VexelApp {
             }
             match ev {
                 Event::StartFile => {
+                    // Nothing from the previous file may leak into this one (history, previews).
                     self.s.loading = true;
                     self.s.chapters.clear();
+                    self.s.time = 0.0;
+                    self.s.duration = 0.0;
+                    self.s.title.clear();
+                    self.s.eof = false;
+                    self.s.width = 0.0;
+                    self.s.cache_time = 0.0;
                 }
+                Event::CommandReply(SNAPSHOT_REPLY) => snapshot_done = true,
                 Event::FileLoaded => self.s.loading = false,
+                Event::EndFile { reason: 0, .. } => self.s.eof = true,
                 Event::EndFile { error: Some(e), .. } => {
                     self.s.loading = false;
                     toast = Some(format!("Couldn't play this file: {e}"));
                 }
-                Event::EndFile { .. } | Event::VideoReconfig | Event::Shutdown => {}
+                Event::EndFile { .. } | Event::VideoReconfig | Event::PlaybackRestart | Event::CommandReply(_) | Event::Shutdown => {}
                 Event::Property(name, v) => {
                     let num = |v: &Value| if let Value::Num(n) = v { *n } else { 0.0 };
                     let flag = |v: &Value| matches!(v, Value::Flag(true));
@@ -188,6 +298,19 @@ impl VexelApp {
         }
         if let Some(t) = toast {
             self.toast(t);
+        }
+        if snapshot_done {
+            if let Some(p) = self.snapshot_for.take() {
+                self.thumbs.refresh_resume(&p);
+            }
+        }
+        // Pausing is a natural "I might stop here" moment: save progress + snapshot.
+        if self.s.paused && !was_paused && !self.s.loading {
+            self.leave_current();
+        }
+        if (self.s.volume - old_vol).abs() > 0.01 || self.s.mute != old_mute {
+            self.lib.volume = Some(self.s.volume);
+            self.lib.muted = self.s.mute;
         }
     }
 
@@ -226,6 +349,9 @@ impl VexelApp {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return; // typing in a text field (library search)
+        }
         let mut actions: Vec<fn(&mut VexelApp, &egui::Context)> = Vec::new();
         ctx.input_mut(|i| {
             let none = Modifiers::NONE;
@@ -251,8 +377,18 @@ impl VexelApp {
             });
             on(none, Key::F, |a, c| a.toggle_fullscreen(c));
             on(none, Key::Enter, |a, c| a.toggle_fullscreen(c));
-            on(none, Key::Escape, |_, c| c.send_viewport_cmd(ViewportCommand::Fullscreen(false)));
+            on(none, Key::Escape, |a, c| {
+                if a.chapters_open {
+                    a.chapters_open = false;
+                } else {
+                    c.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                }
+            });
+            on(none, Key::PageDown, |a, _| a.chapter_step(1));
+            on(none, Key::PageUp, |a, _| a.chapter_step(-1));
+            on(none, Key::C, |a, _| a.chapters_open = !a.chapters_open && !a.s.chapters.is_empty());
             on(none, Key::O, |a, _| a.open_dialog());
+            on(none, Key::Backspace, |a, _| a.go_home());
             on(Modifiers::COMMAND, Key::O, |a, _| a.open_dialog());
         });
         for f in actions {
@@ -271,8 +407,31 @@ impl VexelApp {
             }
         }
         self.pump_events();
+        self.thumbs.poll(&ctx);
+        self.previews.poll(&ctx);
+        // Seek previews follow whatever video is open (local files only: no double streaming).
+        if self.has_media() && !self.s.loading && self.s.width > 0.0 && self.s.duration > 0.0 && self.preview_for != self.s.path && !self.s.path.contains("://") {
+            self.preview_for = self.s.path.clone();
+            self.previews.open(&self.s.path, self.s.duration);
+        } else if !self.has_media() && !self.preview_for.is_empty() {
+            self.preview_for.clear();
+            self.previews.close();
+        }
         let screen = ctx.content_rect();
         let now = ctx.input(|i| i.time);
+        if self.has_media() && !self.s.loading && !self.s.seeking && self.s.duration > 0.0 && !self.s.paused {
+            if now - self.last_save > SAVE_EVERY {
+                self.last_save = now;
+                let pos = if self.s.eof { self.s.duration } else { self.s.time };
+                self.lib.record(&self.s.path.clone(), &self.s.title.clone(), self.s.duration, pos);
+                self.lib.save();
+            }
+            if now - self.last_snapshot > SNAPSHOT_EVERY {
+                self.last_snapshot = now;
+                self.snapshot(false);
+            }
+            ctx.request_repaint_after(Duration::from_secs_f64(SAVE_EVERY));
+        }
 
         // Window title follows the media.
         let title = if self.has_media() && !self.s.title.is_empty() { format!("{} — Vexel", self.s.title) } else { "Vexel".into() };
@@ -299,7 +458,7 @@ impl VexelApp {
         let over_bars = pointer.is_some_and(|p| top_rect.expand(6.0).contains(p) || bottom_rect.expand(6.0).contains(p));
 
         let idle_for = now - self.last_input;
-        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || idle_for < HIDE_AFTER;
+        let show = !self.has_media() || self.s.paused || self.s.eof || over_bars || self.seek_drag.is_some() || self.chapters_open || idle_for < HIDE_AFTER;
         let vis = ctx.animate_bool_with_time(Id::unique("vexel_bars"), show, 0.22);
         if show && self.has_media() && !self.s.paused {
             ctx.request_repaint_after(Duration::from_secs_f64((HIDE_AFTER - idle_for).max(0.05)));
@@ -316,7 +475,11 @@ impl VexelApp {
         let resizing = self.resize_edges(&ctx, screen);
         if !resizing && self.has_media() {
             if stage.clicked() {
-                self.toggle_pause();
+                if self.chapters_open {
+                    self.chapters_open = false;
+                } else {
+                    self.toggle_pause();
+                }
             }
             if stage.double_clicked() {
                 self.toggle_fullscreen(&ctx);
@@ -335,7 +498,11 @@ impl VexelApp {
         if let Some(e) = self.error.clone() {
             self.error_screen(ui, screen, &e);
         } else if !self.has_media() {
-            self.home(ui, screen);
+            if self.library_has_content() {
+                self.library_home(ui, screen);
+            } else {
+                self.home(ui, screen);
+            }
         }
 
         if self.s.loading || self.s.buffering || (self.s.seeking && self.s.paused) {
@@ -347,8 +514,10 @@ impl VexelApp {
             self.top_bar(&ctx, top_rect, vis);
             if self.has_media() {
                 self.control_bar(&ctx, bottom_rect, vis);
+                self.chapters_panel(&ctx, bottom_rect, vis);
             }
         }
+        self.resume_chip(&ctx, bottom_rect, now);
         self.draw_osd(&ctx, screen, now, vis);
         self.drop_overlay(&ctx, screen);
     }
@@ -427,6 +596,7 @@ impl VexelApp {
         let (maximized, fullscreen) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
         let title = if self.has_media() && !self.s.title.is_empty() { self.s.title.clone() } else { String::new() };
         let mut close = false;
+        let mut go_home = false;
         egui::Area::new(Id::unique("vexel_top")).order(Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             ui.set_opacity(vis);
             glass(ui, rect, 14, |ui| {
@@ -477,12 +647,18 @@ impl VexelApp {
                         if window_button(ui, Icon::Open, DIM).on_hover_text("Open file (O)").clicked() {
                             self.open_dialog();
                         }
+                        if self.has_media() && window_button(ui, Icon::Home, DIM).on_hover_text("Library (Backspace)").clicked() {
+                            go_home = true;
+                        }
                     });
                 });
             });
         });
         if close {
             ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if go_home {
+            self.go_home();
         }
     }
 
@@ -496,42 +672,58 @@ impl VexelApp {
                     ui.add_space(2.0);
                     self.timeline(ui);
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if icon_button(ui, Icon::Back10, 34.0, TEXT).on_hover_text("Back 10 s (J)").clicked() {
-                            self.seek_by(-10.0);
+                    // Three zones: time on the left, transport dead-centre, volume etc. on the right.
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+                    let gap = 10.0;
+                    let centre = Rect::from_center_size(row.center(), vec2(34.0 * 2.0 + 48.0 + gap * 2.0, row.height()));
+                    let zone = |ui: &mut Ui, r: Rect, layout: egui::Layout| ui.new_child(egui::UiBuilder::new().max_rect(r).layout(layout));
+
+                    let mut mid = zone(ui, centre, egui::Layout::left_to_right(egui::Align::Center));
+                    mid.spacing_mut().item_spacing.x = gap;
+                    if icon_button(&mut mid, Icon::Back10, 34.0, TEXT).on_hover_text("Back 10 s (J)").clicked() {
+                        self.seek_by(-10.0);
+                    }
+                    if play_button(&mut mid, self.s.paused || self.s.eof).on_hover_text("Play / pause (Space)").clicked() {
+                        self.toggle_pause();
+                    }
+                    if icon_button(&mut mid, Icon::Forward10, 34.0, TEXT).on_hover_text("Forward 10 s (L)").clicked() {
+                        self.seek_by(10.0);
+                    }
+
+                    let left_r = Rect::from_min_max(pos2(row.left() + 4.0, row.top()), pos2(centre.left() - 16.0, row.bottom()));
+                    let mut left = zone(ui, left_r, egui::Layout::left_to_right(egui::Align::Center));
+                    left.spacing_mut().item_spacing.x = 6.0;
+                    let shown = self.seek_drag.unwrap_or(self.s.time);
+                    let right = if self.show_remaining { format!("−{}", fmt_time(self.s.duration - shown)) } else { fmt_time(self.s.duration) };
+                    left.add(egui::Label::new(egui::RichText::new(fmt_time(shown)).font(theme::bold(17.0)).color(TEXT)).selectable(false));
+                    let r = left.add(egui::Label::new(egui::RichText::new(format!("/  {right}")).font(theme::font(16.0)).color(DIM)).sense(Sense::click()).selectable(false));
+                    if r.on_hover_text("Show remaining / total").on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        self.show_remaining = !self.show_remaining;
+                    }
+                    if let Some((_, name)) = self.current_chapter().filter(|(_, n)| !n.is_empty()) {
+                        left.add_space(8.0);
+                        left.add(egui::Label::new(egui::RichText::new(name).font(theme::font(13.5)).color(MUTED)).truncate().selectable(false));
+                    }
+
+                    let right_r = Rect::from_min_max(pos2(centre.right() + 16.0, row.top()), pos2(row.right(), row.bottom()));
+                    let mut rt = zone(ui, right_r, egui::Layout::right_to_left(egui::Align::Center));
+                    rt.spacing_mut().item_spacing.x = 6.0;
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    if icon_button(&mut rt, if fs { Icon::ExitFullscreen } else { Icon::Fullscreen }, 34.0, TEXT).on_hover_text("Full screen (F)").clicked() {
+                        self.toggle_fullscreen(ctx);
+                    }
+                    if !self.s.chapters.is_empty() {
+                        let b = icon_button(&mut rt, Icon::Chapters, 34.0, if self.chapters_open { CYAN } else { TEXT }).on_hover_text("Chapters (C)");
+                        self.chapters_button = b.rect;
+                        if b.clicked() {
+                            self.chapters_open = !self.chapters_open;
                         }
-                        if play_button(ui, self.s.paused || self.s.eof).on_hover_text("Play / pause (Space)").clicked() {
-                            self.toggle_pause();
-                        }
-                        if icon_button(ui, Icon::Forward10, 34.0, TEXT).on_hover_text("Forward 10 s (L)").clicked() {
-                            self.seek_by(10.0);
-                        }
-                        ui.add_space(8.0);
-                        let shown = self.seek_drag.unwrap_or(self.s.time);
-                        let right = if self.show_remaining { format!("−{}", fmt_time(self.s.duration - shown)) } else { fmt_time(self.s.duration) };
-                        ui.label(egui::RichText::new(fmt_time(shown)).font(theme::bold(14.0)).color(TEXT));
-                        let r = ui.add(egui::Label::new(egui::RichText::new(format!("/  {right}")).font(theme::font(14.0)).color(DIM)).sense(Sense::click()));
-                        if r.on_hover_text("Show remaining / total").clicked() {
-                            self.show_remaining = !self.show_remaining;
-                        }
-                        if let Some((_, name)) = self.current_chapter().filter(|(_, n)| !n.is_empty()) {
-                            ui.add_space(8.0);
-                            ui.add(egui::Label::new(egui::RichText::new(name).font(theme::font(13.0)).color(MUTED)).truncate().selectable(false));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                            if icon_button(ui, if fs { Icon::ExitFullscreen } else { Icon::Fullscreen }, 34.0, TEXT).on_hover_text("Full screen (F)").clicked() {
-                                self.toggle_fullscreen(ctx);
-                            }
-                            ui.add_space(6.0);
-                            self.volume(ui);
-                            if (self.s.speed - 1.0).abs() > 0.01 {
-                                ui.label(egui::RichText::new(format!("{:.2}×", self.s.speed)).font(theme::bold(13.0)).color(CYAN));
-                            }
-                        });
-                    });
+                    }
+                    rt.add_space(6.0);
+                    self.volume(&mut rt);
+                    if (self.s.speed - 1.0).abs() > 0.01 {
+                        rt.label(egui::RichText::new(format!("{:.2}×", self.s.speed)).font(theme::bold(13.0)).color(CYAN));
+                    }
                 });
             });
         });
@@ -581,14 +773,44 @@ impl VexelApp {
                 Some(c) => format!("{}  ·  {c}", fmt_time(t)),
                 None => fmt_time(t),
             };
-            let galley = ui.painter().layout_no_wrap(label, theme::bold(13.0), TEXT);
-            let size = galley.size() + vec2(18.0, 10.0);
-            let x = pos.x.clamp(rect.left() + size.x / 2.0, rect.right() - size.x / 2.0);
-            let bubble = Rect::from_center_size(pos2(x, rect.top() - 22.0), size);
             let fg = ui.ctx().layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("vexel_seek_tip")));
-            fg.rect_filled(bubble, CornerRadius::same(8), Color32::from_rgba_premultiplied(14, 16, 26, 235));
-            fg.rect_stroke(bubble, CornerRadius::same(8), Stroke::new(1.0, VIOLET.gamma_multiply(0.6)), StrokeKind::Inside);
-            fg.galley(bubble.center() - galley.size() / 2.0, galley, TEXT);
+            // Hover mark on the track.
+            p.rect_filled(Rect::from_center_size(pos2(pos.x.clamp(track.left(), track.right()), track.center().y), vec2(2.0, thick + 8.0)), CornerRadius::same(1), Color32::from_white_alpha(170));
+            if self.previews.active() {
+                // Preview card: frame + time · chapter, floating above the controls.
+                let tex = self.previews.at(t).cloned();
+                let (iw, ih) = tex.as_ref().map(|t| t.resolution().map(|v| v as f32)).map(|[w, h]| (w, h)).unwrap_or((16.0, 9.0));
+                let k = (232.0 / iw).min(174.0 / ih);
+                let img_size = vec2(iw * k, ih * k);
+                let mut job = egui::text::LayoutJob::simple_singleline(label, theme::bold(13.5), TEXT);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(img_size.x.max(180.0));
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let card_w = img_size.x.max(galley.size().x + 16.0) + 12.0;
+                let card_size = vec2(card_w, img_size.y + 12.0 + 26.0);
+                let screen_r = ui.ctx().content_rect();
+                let x = pos.x.clamp(screen_r.left() + 8.0 + card_size.x / 2.0, screen_r.right() - 8.0 - card_size.x / 2.0);
+                let card = Rect::from_center_size(pos2(x, rect.top() - 26.0 - card_size.y / 2.0), card_size);
+                fg.rect_filled(card.expand(4.0), CornerRadius::same(18), Color32::from_black_alpha(70));
+                fg.rect_filled(card, CornerRadius::same(14), Color32::from_rgba_premultiplied(14, 16, 26, 242));
+                let img = Rect::from_center_size(pos2(card.center().x, card.top() + 6.0 + img_size.y / 2.0), img_size);
+                match &tex {
+                    Some(tex) => chapters::paint_thumb(&fg, img, tex, 9),
+                    None => {
+                        fg.rect_filled(img, CornerRadius::same(9), Color32::from_rgb(20, 22, 34));
+                        icons::draw(&fg, Rect::from_center_size(img.center(), Vec2::splat(28.0)), Icon::Film, MUTED);
+                    }
+                }
+                fg.rect_stroke(card, CornerRadius::same(14), Stroke::new(1.0, VIOLET.gamma_multiply(0.6)), StrokeKind::Inside);
+                fg.galley(pos2(card.center().x - galley.size().x / 2.0, img.bottom() + 5.0), galley, TEXT);
+            } else {
+                let galley = ui.painter().layout_no_wrap(label, theme::bold(13.0), TEXT);
+                let size = galley.size() + vec2(18.0, 10.0);
+                let x = pos.x.clamp(rect.left() + size.x / 2.0, rect.right() - size.x / 2.0);
+                let bubble = Rect::from_center_size(pos2(x, rect.top() - 22.0), size);
+                fg.rect_filled(bubble, CornerRadius::same(8), Color32::from_rgba_premultiplied(14, 16, 26, 235));
+                fg.rect_stroke(bubble, CornerRadius::same(8), Stroke::new(1.0, VIOLET.gamma_multiply(0.6)), StrokeKind::Inside);
+                fg.galley(bubble.center() - galley.size() / 2.0, galley, TEXT);
+            }
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
@@ -656,7 +878,8 @@ impl VexelApp {
     fn home(&mut self, ui: &mut Ui, screen: Rect) {
         let ctx = ui.ctx().clone();
         let logo = self.logo(&ctx);
-        let p = ui.painter();
+        let painter = ui.painter().clone();
+        let p = &painter;
         let c = screen.center() - vec2(0.0, 30.0);
         theme::glow(p, c + vec2(-120.0, -40.0), 420.0, VIOLET, 1.0);
         theme::glow(p, c + vec2(160.0, 60.0), 360.0, CYAN, 0.8);
@@ -665,17 +888,24 @@ impl VexelApp {
         p.galley(c - vec2(word.size().x / 2.0, 20.0), word, TEXT);
         p.text(c + vec2(0.0, 40.0), Align2::CENTER_CENTER, "Drop a video anywhere, or", theme::font(15.0), DIM);
 
-        let btn = Rect::from_center_size(c + vec2(0.0, 92.0), vec2(220.0, 48.0));
-        let resp = ui.interact(btn, Id::unique("vexel_open_btn"), Sense::click());
-        let hover = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.15);
-        theme::glow(p, btn.center(), 130.0 + hover * 30.0, VIOLET, 0.6 + hover * 0.6);
-        theme::gradient_bar(p, btn, btn, 1.0);
-        let label_rect = Rect::from_center_size(btn.center(), vec2(150.0, 22.0));
-        icons::draw(p, Rect::from_min_size(label_rect.left_top() + vec2(-6.0, 0.0), Vec2::splat(22.0)), Icon::Open, Color32::WHITE);
-        p.text(label_rect.center() + vec2(14.0, 0.0), Align2::CENTER_CENTER, "Open media", theme::bold(16.0), Color32::WHITE);
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        // Two pills side by side: open a file now, or build a library from folders.
+        let width_of = |t: &str| p.layout_no_wrap(t.to_string(), theme::bold(14.5), TEXT).size().x + 58.0;
+        let gap = 12.0;
+        let row_w = width_of("Open media") + gap + width_of("Add folder");
+        let row = Rect::from_center_size(c + vec2(0.0, 92.0), vec2(row_w, 42.0));
+        theme::glow(p, row.left_center() + vec2(width_of("Open media") / 2.0, 0.0), 150.0, VIOLET, 0.7);
+        let (mut open, mut add) = (false, false);
+        let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        row_ui.spacing_mut().item_spacing.x = gap;
+        open |= home::pill(&mut row_ui, Icon::Open, "Open media", true).clicked();
+        add |= home::pill(&mut row_ui, Icon::FolderPlus, "Add folder", false).clicked();
+        if open {
             self.open_dialog();
         }
+        if add {
+            self.add_folder();
+        }
+        p.text(c + vec2(0.0, 140.0), Align2::CENTER_CENTER, "Add the folders where your movies and shows live to build your library", theme::font(13.0), MUTED);
         let hints = "Space play / pause   ·   ← → seek   ·   ↑ ↓ volume   ·   F full screen   ·   O open";
         p.text(pos2(screen.center().x, screen.bottom() - 34.0), Align2::CENTER_CENTER, hints, theme::font(12.5), MUTED);
     }
@@ -709,6 +939,43 @@ impl VexelApp {
         p.rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, VIOLET.gamma_multiply(0.5 * alpha)), StrokeKind::Inside);
         p.galley(r.center() - galley.size() / 2.0, galley, TEXT.gamma_multiply(alpha));
         ctx.request_repaint();
+    }
+
+    /// "Resumed at 12:34 · Start over" for a few seconds after resuming.
+    fn resume_chip(&mut self, ctx: &egui::Context, bar: Rect, now: f64) {
+        let Some((pos, shown)) = self.resumed else { return };
+        if self.s.loading {
+            return;
+        }
+        if shown == 0.0 {
+            self.resumed = Some((pos, now));
+            return;
+        }
+        let age = now - shown;
+        if age > 7.0 || !self.has_media() {
+            self.resumed = None;
+            return;
+        }
+        let a = ((7.0 - age) / 0.4).clamp(0.0, 1.0).min((age / 0.2).clamp(0.0, 1.0)) as f32;
+        let mut start_over = false;
+        egui::Area::new(Id::unique("vexel_resume")).order(Order::Foreground).fixed_pos(pos2(bar.left() + 4.0, bar.top() - 52.0)).show(ctx, |ui| {
+            ui.set_opacity(a);
+            Frame::new().fill(GLASS).stroke(Stroke::new(1.0, VIOLET.gamma_multiply(0.6))).corner_radius(CornerRadius::same(18)).inner_margin(Margin::symmetric(14, 7)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Resumed at {}", fmt_time(pos))).font(theme::bold(14.0)).color(TEXT));
+                    ui.add_space(6.0);
+                    let b = ui.add(egui::Label::new(egui::RichText::new("Start over").font(theme::bold(14.0)).color(CYAN)).sense(Sense::click()));
+                    if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        start_over = true;
+                    }
+                });
+            });
+        });
+        ctx.request_repaint();
+        if start_over {
+            self.cmd(&["seek", "0", "absolute+exact"]);
+            self.resumed = None;
+        }
     }
 
     fn drop_files(&mut self, ctx: &egui::Context) {
@@ -810,6 +1077,8 @@ impl eframe::App for VexelApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.leave_current_with(true);
+        self.lib.save();
         if let (Some(r), Some(gl)) = (self.renderer.take(), gl) {
             r.destroy(gl);
         }
