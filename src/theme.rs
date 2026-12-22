@@ -10,6 +10,8 @@ pub const VIOLET: Color32 = Color32::from_rgb(140, 92, 255);
 pub const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 pub const RED: Color32 = Color32::from_rgb(255, 84, 112);
 pub const AMBER: Color32 = Color32::from_rgb(255, 184, 48);
+/// Good news: an update is available.
+pub const GREEN: Color32 = Color32::from_rgb(52, 211, 120);
 
 /// Frosted glass panel fill and its hairline edge.
 pub const GLASS: Color32 = Color32::from_rgba_premultiplied(11, 13, 22, 214);

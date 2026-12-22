@@ -471,6 +471,30 @@ impl VexelApp {
                 ui.label(egui::RichText::new(format!("Version {}  ·  a media player from the future", env!("CARGO_PKG_VERSION"))).font(theme::font(13.0)).color(DIM));
             });
         });
+        section(ui, "UPDATES");
+        toggle(ui, "Check for updates", "Asks GitHub for a newer Vexel at start and every few hours (sends only the version you have)", &mut self.lib.settings.check_updates);
+        let state = self.updater.state.clone();
+        let (text, color) = match &state {
+            crate::update::State::Idle => ("Not checked yet".to_string(), MUTED),
+            crate::update::State::Checking => ("Checking…".to_string(), DIM),
+            crate::update::State::UpToDate => (format!("You have the latest version ({})", env!("CARGO_PKG_VERSION")), CYAN),
+            crate::update::State::Failed { release: None, error } => (error.clone(), AMBER),
+            crate::update::State::Installed => ("Installed: restarting…".to_string(), GREEN),
+            _ => (format!("Vexel {} is available", self.updater.release().map(|r| r.version.as_str()).unwrap_or("")), GREEN),
+        };
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(13.5)).color(color)).wrap());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.updater.release().is_some() {
+                    if small_button(ui, Icon::Update, "See what's new").clicked() {
+                        self.settings_open = false;
+                        self.update_open = true;
+                    }
+                } else if !matches!(state, crate::update::State::Checking | crate::update::State::Installed) && small_button(ui, Icon::Update, "Check now").clicked() {
+                    self.updater.check();
+                }
+            });
+        });
         section(ui, "ENGINE");
         let get = |k: &str| self.mpv.as_ref().and_then(|m| m.get_str(k)).unwrap_or_else(|| "—".into());
         let decoder = if self.has_media() && self.s.width > 0.0 { decoder_name(&get("hwdec-current")) } else { "Nothing playing".into() };

@@ -9,6 +9,7 @@ mod settings;
 mod stream;
 mod studio;
 mod tools;
+mod updates;
 
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::icons::{self, Icon};
 use crate::library::{self, Library, SharedScan, Thumbs, TrackPrefs};
 use crate::mpv::{Event, Mpv, Renderer, Value};
 use crate::preview::Previews;
+use crate::update::{self, Updater};
 use crate::theme::{self, *};
 
 /// Progress is written to the library this often while playing.
@@ -118,6 +120,14 @@ pub struct VexelApp {
     wheel_seek: f64,
     wheel_speed: f64,
     settings_open: bool,
+    /// New versions from GitHub, and the "Update available" dialog.
+    updater: Updater,
+    update_open: bool,
+    next_update_check: f64,
+    /// Restart into the new version on exit (after an update was installed).
+    restart: bool,
+    /// From an update's restart: where to pick up the first file.
+    launch: update::Resume,
     /// "Open a stream" dialog.
     url_open: bool,
     url_text: String,
@@ -150,7 +160,7 @@ fn fmt_time(secs: f64) -> String {
 
 impl VexelApp {
     /// `mpv_opts`: `--mpv-<option>=<value>` pass-throughs from the command line (applied before the file loads).
-    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<String>, mpv_opts: Vec<(String, String)>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<String>, mpv_opts: Vec<(String, String)>, launch: update::Resume) -> Self {
         theme::apply(&cc.egui_ctx);
         let (mpv, error) = match Mpv::new(&cc.egui_ctx) {
             Ok(m) => (Some(m), None),
@@ -206,6 +216,11 @@ impl VexelApp {
             wheel_seek: 0.0,
             wheel_speed: 0.0,
             settings_open: false,
+            updater: Updater::new(&cc.egui_ctx),
+            update_open: false,
+            next_update_check: 5.0,
+            restart: false,
+            launch,
             url_open: false,
             url_text: String::new(),
             url_focus: false,
@@ -590,6 +605,12 @@ impl VexelApp {
             }
             return;
         }
+        if self.update_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && !self.updater.busy() {
+                self.update_open = false;
+            }
+            return;
+        }
         if self.url_open {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::COMMAND, Key::U)) {
                 self.url_open = false;
@@ -695,13 +716,22 @@ impl VexelApp {
         self.ensure_renderer(&ctx, frame);
         if self.renderer.is_some() || self.error.is_some() {
             if let Some(f) = self.pending_open.take() {
-                self.open(&f);
+                // After an update's restart: same spot, same pause state.
+                let launch = std::mem::take(&mut self.launch);
+                match launch.start {
+                    Some(start) if !library::is_vexel_link(&f) => self.open_with(&f, None, Some(start)),
+                    _ => self.open(&f),
+                }
+                if launch.paused {
+                    self.set("pause", "yes");
+                }
             }
         }
         self.pump_events();
         self.session_tick(&ctx);
         self.thumbs.poll(&ctx);
         self.previews.poll(&ctx);
+        self.update_tick(&ctx);
         // Seek previews follow whatever video is open (local files only: no double streaming).
         // Anything else open (a stream, nothing, previews off) drops the last video's previews.
         let wanted = self.lib.settings.previews && self.has_media() && !self.s.path.contains("://");
@@ -831,7 +861,8 @@ impl VexelApp {
         }
         self.settings_page(&ctx, screen);
         self.url_page(&ctx, screen);
-        if !self.settings_open && !self.url_open {
+        self.update_page(&ctx, screen);
+        if !self.settings_open && !self.url_open && !self.update_open {
             self.up_next_card(&ctx, bottom_rect, now);
             self.resume_chip(&ctx, bottom_rect, now);
             self.tools_overlays(&ctx, screen, bottom_rect, now);
@@ -913,6 +944,7 @@ impl VexelApp {
         let logo = self.logo(ctx);
         let (maximized, fullscreen) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
         let title = if self.has_media() && !self.s.title.is_empty() { self.s.title.clone() } else { String::new() };
+        let update_ready = self.updater.release().is_some();
         let mut close = false;
         let mut go_home = false;
         let mut open_url = false;
@@ -938,7 +970,7 @@ impl VexelApp {
                         ui.label(egui::RichText::new("·").color(MUTED));
                         ui.add_space(6.0);
                         // Room left once the buttons on the right are counted (36 px each, 2 px apart).
-                        let buttons = 1 + if fullscreen { 1 } else { 2 } + 4 + usize::from(self.has_media());
+                        let buttons = 1 + if fullscreen { 1 } else { 2 } + 4 + usize::from(self.has_media()) + usize::from(update_ready);
                         let room = ui.available_width() - buttons as f32 * 38.0 - 6.0 - 16.0;
                         marquee(ui, &title, theme::font(14.0), DIM, room, vis > 0.0);
                     }
@@ -974,6 +1006,11 @@ impl VexelApp {
                         }
                         if window_button(ui, Icon::Open, DIM).on_hover_text("Open file (O)").clicked() {
                             self.open_dialog();
+                        }
+                        if let Some(r) = self.updater.release() {
+                            if window_button(ui, Icon::Update, GREEN).on_hover_text(format!("Vexel {} is available", r.version)).clicked() {
+                                self.update_open = true;
+                            }
                         }
                         if window_button(ui, Icon::Globe, DIM).on_hover_text("Open a stream (Ctrl+U)").clicked() {
                             open_url = true;
@@ -1445,7 +1482,10 @@ fn marquee(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32, width: f
 fn window_button(ui: &mut Ui, icon: Icon, accent: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 30.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-    if hover > 0.0 {
+    if accent == GREEN {
+        // Always tinted: it's news (an update), not a tool.
+        ui.painter().rect_filled(rect, CornerRadius::same(8), GREEN.gamma_multiply(0.16 + 0.14 * hover));
+    } else if hover > 0.0 {
         let fill = if accent == RED { RED.gamma_multiply(0.85 * hover) } else { Color32::from_white_alpha((20.0 * hover) as u8) };
         ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     }
@@ -1506,5 +1546,8 @@ impl eframe::App for VexelApp {
             r.destroy(gl);
         }
         self.mpv = None;
+        if self.restart {
+            self.restart_new_version();
+        }
     }
 }

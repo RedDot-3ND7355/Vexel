@@ -17,6 +17,7 @@
 - **Playback tools**: speed from 0.25× to 4× with voice pitch correction, **hold on the video for 2×**, A-B loop, repeat, frame-by-frame stepping, and full-resolution **screenshots** (with or without subtitles).
 - **Streams**: paste a link anywhere (**Ctrl+V**) or press **Ctrl+U**. Direct links (MP4, HLS `.m3u8`, DASH `.mpd`, `rtmp://`, `rtsp://`, `srt://`) play as they are; YouTube, Twitch and 1,000+ other sites play through [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases/latest) when it's next to `vexel.exe` or installed (`winget install yt-dlp`).
 - **Browser extension** for Chrome, Edge, Brave and other Chromium browsers: play the video on a web page in Vexel. See [Browser extension](#browser-extension) below.
+- **Updates itself**: when a new version is out, a green button appears in the top bar. It shows what's new, downloads and checks the update, and restarts Vexel on the same video at the same moment. Turn the check off in Settings → About.
 - Keyboard-first, with mouse gestures (wheel for volume, Ctrl+wheel for speed, Shift+wheel to seek). Press **Ctrl+,** and open Shortcuts for the full list.
 
 ### Settings
@@ -93,6 +94,7 @@ Vexel needs libmpv client API 2.x and Windows 10 or 11 (x64).
 - Library, history and settings: `%APPDATA%\Vexel\library.json`
 - Thumbnails and snapshots: `%LOCALAPPDATA%\Vexel\thumbs`
 - Screenshots: `Pictures\Vexel` (configurable)
+- Updates: downloaded to `%APPDATA%\Vexel\update` and removed once installed. The update check asks GitHub for the latest release and sends nothing but the version you have.
 - The `vexel://` link registration (for the browser extension): `HKEY_CURRENT_USER\Software\Classes\vexel`. Delete this key to remove it.
 
 ## License

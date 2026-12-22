@@ -11,6 +11,7 @@ mod mpv;
 mod preview;
 mod protocol;
 mod theme;
+mod update;
 
 use eframe::egui;
 
@@ -25,6 +26,9 @@ fn main() -> eframe::Result {
     let mpv_opts: Vec<(String, String)> = std::env::args()
         .filter_map(|a| a.strip_prefix("--mpv-").and_then(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())))
         .collect();
+    // Restarted by an update: let the old Vexel finish closing first, then tidy up.
+    update::after_restart();
+    let resume = update::Resume::from_args();
     let lib = library::Library::load();
     // One window: a running Vexel plays the file instead (test runs with --mpv- options always get their own).
     if lib.settings.one_window && mpv_opts.is_empty() && instance::send_to_running(file.as_deref()) {
@@ -50,7 +54,8 @@ fn main() -> eframe::Result {
         viewport: viewport
             .with_decorations(false)
             .with_drag_and_drop(true)
-            .with_icon(icon),
+            .with_icon(icon)
+            .with_fullscreen(resume.fullscreen),
         renderer: eframe::Renderer::Glow,
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: true, ..Default::default() },
         multisampling: 0,
@@ -59,7 +64,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     drop(lib);
-    eframe::run_native("Vexel", options, Box::new(move |cc| Ok(Box::new(app::VexelApp::new(cc, file, mpv_opts)))))
+    eframe::run_native("Vexel", options, Box::new(move |cc| Ok(Box::new(app::VexelApp::new(cc, file, mpv_opts, resume)))))
 }
 
 /// True when a window at (x, y) with width w would still have its title bar on the desktop.

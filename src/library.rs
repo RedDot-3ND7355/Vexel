@@ -480,6 +480,8 @@ pub struct Settings {
     pub one_window: bool,
     /// When a file ends, count down and play the next one in its folder.
     pub autoplay_next: bool,
+    /// Look for new versions on GitHub (at start, then every few hours).
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -506,6 +508,7 @@ impl Default for Settings {
             sub_files: true,
             one_window: true,
             autoplay_next: true,
+            check_updates: true,
         }
     }
 }

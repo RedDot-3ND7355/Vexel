@@ -31,6 +31,8 @@ pub enum Icon {
     Settings,
     /// A stream / web link.
     Globe,
+    /// Download an update: an arrow into a tray.
+    Update,
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, a0: f32, a1: f32, stroke: Stroke) {
@@ -201,6 +203,11 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             ));
             p.line_segment([at(0.14, 0.46), at(0.84, 0.46)], stroke);
+        }
+        Icon::Update => {
+            p.line_segment([at(0.5, 0.14), at(0.5, 0.6)], stroke);
+            p.add(Shape::line(vec![at(0.32, 0.43), at(0.5, 0.61), at(0.68, 0.43)], stroke));
+            p.add(Shape::line(vec![at(0.16, 0.6), at(0.16, 0.82), at(0.84, 0.82), at(0.84, 0.6)], stroke));
         }
     }
 }
