@@ -703,13 +703,17 @@ impl VexelApp {
         self.thumbs.poll(&ctx);
         self.previews.poll(&ctx);
         // Seek previews follow whatever video is open (local files only: no double streaming).
-        let previews = self.lib.settings.previews;
-        if previews && self.has_media() && !self.s.loading && self.s.width > 0.0 && self.s.duration > 0.0 && self.preview_for != self.s.path && !self.s.path.contains("://") {
-            self.preview_for = self.s.path.clone();
-            self.previews.open(&self.s.path, self.s.duration);
-        } else if (!self.has_media() || !previews) && !self.preview_for.is_empty() {
-            self.preview_for.clear();
-            self.previews.close();
+        // Anything else open (a stream, nothing, previews off) drops the last video's previews.
+        let wanted = self.lib.settings.previews && self.has_media() && !self.s.path.contains("://");
+        if self.preview_for != self.s.path || !wanted {
+            if !self.preview_for.is_empty() {
+                self.preview_for.clear();
+                self.previews.close();
+            }
+            if wanted && !self.s.loading && self.s.width > 0.0 && self.s.duration > 0.0 {
+                self.preview_for = self.s.path.clone();
+                self.previews.open(&self.s.path, self.s.duration);
+            }
         }
         let screen = ctx.content_rect();
         let now = ctx.input(|i| i.time);
@@ -933,7 +937,10 @@ impl VexelApp {
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("·").color(MUTED));
                         ui.add_space(6.0);
-                        ui.add(egui::Label::new(egui::RichText::new(&title).font(theme::font(14.0)).color(DIM)).truncate().selectable(false));
+                        // Room left once the buttons on the right are counted (36 px each, 2 px apart).
+                        let buttons = 1 + if fullscreen { 1 } else { 2 } + 4 + usize::from(self.has_media());
+                        let room = ui.available_width() - buttons as f32 * 38.0 - 6.0 - 16.0;
+                        marquee(ui, &title, theme::font(14.0), DIM, room, vis > 0.0);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -1382,9 +1389,10 @@ impl VexelApp {
 
 /// Frosted glass capsule filling `rect`.
 fn glass(ui: &mut Ui, rect: Rect, radius: u8, add: impl FnOnce(&mut Ui)) {
-    ui.painter().rect_filled(rect.translate(vec2(0.0, 6.0)).expand(2.0), CornerRadius::same(radius + 2), Color32::from_black_alpha(70));
     Frame::new()
         .fill(GLASS)
+        // A faint, soft lift off the video (no hard-edged slab underneath).
+        .shadow(egui::epaint::Shadow { offset: [0, 2], blur: 14, spread: 0, color: Color32::from_black_alpha(36) })
         .stroke(theme::hairline())
         .corner_radius(CornerRadius::same(radius))
         .inner_margin(Margin::symmetric(14, 6))
@@ -1403,6 +1411,35 @@ fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
     }
     icons::draw(ui.painter(), rect.shrink(size * 0.2), icon, color);
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// One line of text in `width`: as is when it fits, otherwise scrolling left on a loop
+/// (a pause at the start of each pass, then the text slides by and follows itself round).
+fn marquee(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32, width: f32, animate: bool) {
+    const SPEED: f32 = 40.0; // px per second
+    const PAUSE: f64 = 2.0; // seconds at rest before each pass
+    const GAP: f32 = 48.0; // between the end and the next copy
+    let width = width.max(0.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::hover());
+    if width < 8.0 {
+        return;
+    }
+    let y = rect.center().y - galley.size().y / 2.0;
+    if galley.size().x <= width {
+        ui.painter().galley(pos2(rect.left(), y), galley, color);
+        return;
+    }
+    let lap = galley.size().x + GAP;
+    let cycle = PAUSE + (lap / SPEED) as f64;
+    let t = ui.input(|i| i.time) % cycle;
+    let offset = if t < PAUSE { 0.0 } else { ((t - PAUSE) as f32 * SPEED).min(lap) };
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.galley(pos2(rect.left() - offset, y), galley.clone(), color);
+    painter.galley(pos2(rect.left() - offset + lap, y), galley, color);
+    if animate {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn window_button(ui: &mut Ui, icon: Icon, accent: Color32) -> Response {
