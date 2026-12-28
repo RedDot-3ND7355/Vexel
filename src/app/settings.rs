@@ -121,6 +121,9 @@ pub fn apply(m: &Mpv, old: Option<&Settings>, s: &Settings) {
     if changed(|s| s.slang.clone()) {
         m.set("slang", &s.slang);
     }
+    if changed(|s| s.folder_art.to_string()) {
+        m.set("cover-art-whitelist", library::cover_whitelist(s.folder_art));
+    }
     if changed(|s| s.sub_files.to_string()) {
         m.set("sub-auto", if s.sub_files { "fuzzy" } else { "no" });
     }
@@ -246,6 +249,7 @@ impl VexelApp {
             return;
         }
         let new = self.lib.settings.clone();
+        self.thumbs.set_folder_art(new.folder_art);
         if let Some(m) = &self.mpv {
             apply(m, Some(old), &new);
             if old.exclusive != new.exclusive && self.has_media() {
@@ -359,6 +363,13 @@ impl VexelApp {
             self.set("audio-pitch-correction", if pitch { "yes" } else { "no" });
             self.lib.save();
         }
+        section(ui, "MUSIC");
+        toggle(
+            ui,
+            "Use folder pictures as album art",
+            "Songs without their own art use the folder's cover.jpg / folder.jpg",
+            &mut self.lib.settings.folder_art,
+        );
     }
 
     fn page_subtitles(&mut self, ui: &mut Ui) {

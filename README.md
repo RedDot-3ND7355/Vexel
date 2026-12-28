@@ -4,10 +4,19 @@
 
 ![Library](docs/screenshots/library.png)
 
+## Install
+
+Download **`VexelSetup-<version>.exe`** from [Releases](https://github.com/RedDot-3ND7355/Vexel/releases) and run it. It installs Vexel for your account (no admin) to `%LOCALAPPDATA%\Programs\Vexel` or a folder you pick, adds it to the Start menu (and optionally the desktop), can add it to "Open with" for videos and music, registers the `vexel://` links the browser extension uses, and installs the Visual C++ runtime if it's missing. Uninstall from Settings → Apps.
+
+Prefer no installer? Download `Vexel-<version>-windows-x64.zip`, unzip it anywhere you can write to and run `vexel.exe`. Either way, Vexel then updates itself.
+
+Unattended: `VexelSetup.exe --auto` (options: `--without=desktop`, `--without=files`, `--without=launch`).
+
 ## Features
 
 ### Library
-- **Continue Watching** with "where you stopped" snapshots, recently played, and a thumbnail grid of your media folders that keeps itself up to date.
+- **Continue Watching** with "where you stopped" snapshots, recently played, and a thumbnail grid of your media folders that keeps itself up to date, with **music in its own section** (square album-art tiles, in album and track order).
+- **Album art**: a song shows its own art (embedded, or `Song.jpg` next to `Song.mp3`); songs without art get a placeholder. Settings → Audio can let them use the folder's `cover.jpg` / `folder.jpg`.
 - Resumes where you left off ("Start over" is one click away) and remembers your subtitle / audio track and sync choices **per file**.
 - **Up next**: when an episode ends, the next file in the folder counts down and plays (natural order, so `Ep 2` comes before `Ep 10`).
 
@@ -87,6 +96,8 @@ cargo build --release
 
 The build copies `libmpv-2.dll` next to `target/release/vexel.exe`. Keep the two files together when you move Vexel somewhere else.
 
+To build the release files, run `powershell -ExecutionPolicy Bypass -File build-setup.ps1`: it builds Vexel, then writes `dist/Vexel-<version>-windows-x64.zip` and the installer `dist/VexelSetup-<version>.exe` (`installer/`) with the same files inside.
+
 Vexel needs libmpv client API 2.x and Windows 10 or 11 (x64).
 
 ## Where things are stored
@@ -95,7 +106,8 @@ Vexel needs libmpv client API 2.x and Windows 10 or 11 (x64).
 - Thumbnails and snapshots: `%LOCALAPPDATA%\Vexel\thumbs`
 - Screenshots: `Pictures\Vexel` (configurable)
 - Updates: downloaded to `%APPDATA%\Vexel\update` and removed once installed. The update check asks GitHub for the latest release and sends nothing but the version you have.
-- The `vexel://` link registration (for the browser extension): `HKEY_CURRENT_USER\Software\Classes\vexel`. Delete this key to remove it.
+- The `vexel://` link registration (for the browser extension): `HKEY_CURRENT_USER\Software\Classes\vexel`. Delete this key to remove it (uninstalling removes it too).
+- Installed with setup: the files in `%LOCALAPPDATA%\Programs\Vexel` (or the folder you picked), its Settings → Apps entry, and, if you chose "Open videos and music with Vexel", the `Vexel.Media` file type under `HKEY_CURRENT_USER\Software\Classes`. Uninstalling removes all of it; "Also remove my data" removes the library and thumbnails too.
 
 ## License
 

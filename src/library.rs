@@ -52,12 +52,38 @@ fn fnv(s: &str) -> u64 {
 }
 
 /// Thumbnail of the file itself, or (`resume`) a snapshot of where you stopped.
-pub fn thumb_path(path: &str, resume: bool) -> Option<PathBuf> {
-    cache_dir().map(|d| d.join(format!("{:016x}{}.jpg", fnv(&key(path)), if resume { "-r" } else { "" })))
+/// A song's art depends on whether folder pictures count (`folder_art`), so
+/// each choice has its own file.
+pub fn thumb_path(path: &str, resume: bool, folder_art: bool) -> Option<PathBuf> {
+    let tag = if resume {
+        "-r"
+    } else if is_audio(Path::new(path)) {
+        if folder_art { "-af" } else { "-a" }
+    } else {
+        ""
+    };
+    cache_dir().map(|d| d.join(format!("{:016x}{tag}.jpg", fnv(&key(path)))))
+}
+
+fn has_ext(path: &Path, exts: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).is_some_and(|e| exts.contains(&e.as_str()))
 }
 
 pub fn is_video(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).is_some_and(|e| VIDEO_EXTS.contains(&e.as_str()))
+    has_ext(path, VIDEO_EXTS)
+}
+
+pub fn is_audio(path: &Path) -> bool {
+    has_ext(path, AUDIO_EXTS)
+}
+
+/// mpv's `cover-art-whitelist`: the pictures a song may borrow from its folder.
+/// Without folder art a song shows only its own (embedded, or an image named
+/// like it: "Song.jpg" for "Song.mp3"), so a folder of mixed songs doesn't
+/// give them all one album's cover (Windows Media Player leaves a hidden
+/// Folder.jpg / AlbumArtSmall.jpg of whichever album it saw first).
+pub fn cover_whitelist(folder_art: bool) -> &'static str {
+    if folder_art { "AlbumArt,Album,cover,front,AlbumArtSmall,Folder,.folder,thumb" } else { "" }
 }
 
 /// mpv's media-title is the file name (with extension) when a file has no title tag.
@@ -482,6 +508,8 @@ pub struct Settings {
     pub autoplay_next: bool,
     /// Look for new versions on GitHub (at start, then every few hours).
     pub check_updates: bool,
+    /// Songs without their own art use the folder's cover.jpg / folder.jpg.
+    pub folder_art: bool,
 }
 
 impl Default for Settings {
@@ -509,6 +537,7 @@ impl Default for Settings {
             one_window: true,
             autoplay_next: true,
             check_updates: true,
+            folder_art: false,
         }
     }
 }
@@ -640,7 +669,7 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<MediaFile>, root_label: &str) {
             if !name.starts_with('.') && !SKIP_DIRS.contains(&name.to_lowercase().as_str()) {
                 walk(&path, depth + 1, out, root_label);
             }
-        } else if ft.is_file() && is_video(&path) {
+        } else if ft.is_file() && (is_video(&path) || is_audio(&path)) {
             let modified = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
             out.push(MediaFile {
                 name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(name),
@@ -702,7 +731,7 @@ enum Job {
     /// Decode an existing jpg.
     Load { id: String, file: PathBuf },
     /// Grab a frame from the media with the hidden mpv, then decode it.
-    Make { id: String, media: String, out: PathBuf },
+    Make { id: String, media: String, out: PathBuf, folder_art: bool },
 }
 
 struct Done {
@@ -716,6 +745,8 @@ pub struct Thumbs {
     queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>,
     rx: Receiver<Done>,
     durations: Arc<Mutex<HashMap<String, f64>>>,
+    /// Settings::folder_art, for songs' thumbnails.
+    folder_art: bool,
 }
 
 impl Thumbs {
@@ -727,7 +758,15 @@ impl Thumbs {
         ));
         let (q, d, c) = (queue.clone(), durations.clone(), ctx.clone());
         std::thread::Builder::new().name("vexel-thumbs".into()).spawn(move || worker(q, tx, d, c)).expect("spawn thumbnail thread");
-        Thumbs { textures: HashMap::new(), queue, rx, durations }
+        Thumbs { textures: HashMap::new(), queue, rx, durations, folder_art: false }
+    }
+
+    /// Settings::folder_art changed (or is first known): songs' thumbnails follow.
+    pub fn set_folder_art(&mut self, on: bool) {
+        if on != self.folder_art {
+            self.folder_art = on;
+            self.textures.retain(|k, _| !is_audio(Path::new(k)));
+        }
     }
 
     /// Uploads finished thumbnails; call once per frame.
@@ -746,7 +785,7 @@ impl Thumbs {
         let base = key(path);
         let resume_id = format!("{base}-r");
         if resume && !self.textures.contains_key(&resume_id) {
-            match thumb_path(path, true).filter(|p| p.exists()) {
+            match thumb_path(path, true, false).filter(|p| p.exists()) {
                 Some(file) => {
                     self.textures.insert(resume_id.clone(), Thumb::Loading);
                     self.push(Job::Load { id: resume_id.clone(), file }, true);
@@ -764,7 +803,7 @@ impl Thumbs {
             // Never decode a stream in the background (it would download it again):
             // use the last frame we saw while it played, if any.
             if is_url(path) {
-                match thumb_path(path, true).filter(|p| p.exists()) {
+                match thumb_path(path, true, false).filter(|p| p.exists()) {
                     Some(file) => self.push(Job::Load { id: base.clone(), file }, true),
                     None => {
                         self.textures.insert(base.clone(), Thumb::Missing);
@@ -783,9 +822,10 @@ impl Thumbs {
     /// Queues loading (or making) the thumbnail of a local file.
     fn local_thumb(&mut self, path: &str, base: &str) {
         let id = base.to_string();
-        match thumb_path(path, false) {
+        let folder_art = self.folder_art;
+        match thumb_path(path, false, folder_art) {
             Some(file) if file.exists() => self.push(Job::Load { id, file }, true),
-            Some(out) => self.push(Job::Make { id, media: path.to_string(), out }, false),
+            Some(out) => self.push(Job::Make { id, media: path.to_string(), out, folder_art }, false),
             None => {
                 self.textures.insert(id, Thumb::Missing);
             }
@@ -837,6 +877,8 @@ const THUMB_OPTS: &[(&str, &str)] = &[
     ("sub-auto", "no"),
     ("audio-file-auto", "no"),
     ("hr-seek", "no"),
+    // A song's art is a still picture: mpv would show it for 5 s first.
+    ("image-display-duration", "0"),
 ];
 
 fn worker(queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>, tx: Sender<Done>, durations: Arc<Mutex<HashMap<String, f64>>>, ctx: egui::Context) {
@@ -857,7 +899,7 @@ fn worker(queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>, tx: Sender<Done>, duratio
         };
         let done = match job {
             Job::Load { id, file } => Done { id, image: decode(&file) },
-            Job::Make { id, media, out } => {
+            Job::Make { id, media, out, folder_art } => {
                 if mpv.is_none() {
                     let mut opts = THUMB_OPTS.to_vec();
                     let dir = scratch.to_string_lossy().into_owned();
@@ -865,7 +907,10 @@ fn worker(queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>, tx: Sender<Done>, duratio
                     mpv = Mpv::headless(&opts).ok();
                 }
                 let (image, duration) = match &mpv {
-                    Some(m) => grab(m, &media, &scratch, &out),
+                    Some(m) => {
+                        m.set("cover-art-whitelist", cover_whitelist(folder_art));
+                        grab(m, &media, &scratch, &out)
+                    }
                     None => (None, None),
                 };
                 if let Some(d) = duration {
@@ -885,6 +930,12 @@ fn worker(queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>, tx: Sender<Done>, duratio
     }
 }
 
+/// Whether the loaded file has a picture (video, or a song's art).
+fn has_picture(m: &Mpv) -> bool {
+    let n = m.get_str("track-list/count").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    (0..n).any(|i| m.get_str(&format!("track-list/{i}/type")).as_deref() == Some("video"))
+}
+
 /// One frame (25% in) via mpv's image output, moved to `out`; also reports the duration.
 fn grab(m: &Mpv, media: &str, scratch: &Path, out: &Path) -> (Option<egui::ColorImage>, Option<f64>) {
     let _ = std::fs::create_dir_all(scratch);
@@ -893,7 +944,11 @@ fn grab(m: &Mpv, media: &str, scratch: &Path, out: &Path) -> (Option<egui::Color
             let _ = std::fs::remove_file(e.path());
         }
     }
-    if m.command(&["loadfile", media, "replace"]).is_err() {
+    // A song loads with its audio (muted: ao is null), else mpv gives up on
+    // one without art before saying how long it is.
+    let song = is_audio(Path::new(media));
+    let loaded = if song { m.command(&["loadfile", media, "replace", "-1", "aid=auto"]) } else { m.command(&["loadfile", media, "replace"]) };
+    if loaded.is_err() {
         return (None, None);
     }
     let mut duration = None;
@@ -912,7 +967,13 @@ fn grab(m: &Mpv, media: &str, scratch: &Path, out: &Path) -> (Option<egui::Color
             break;
         }
         match m.wait_event(left) {
-            Some(Event::FileLoaded) => duration = m.get_f64("duration").filter(|d| *d > 0.0),
+            Some(Event::FileLoaded) => {
+                duration = m.get_f64("duration").filter(|d| *d > 0.0);
+                // No art: nothing to grab (and the song would play through).
+                if song && !has_picture(m) {
+                    let _ = m.command(&["stop"]);
+                }
+            }
             Some(Event::EndFile { .. }) => break,
             _ => {}
         }

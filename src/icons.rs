@@ -23,6 +23,8 @@ pub enum Icon {
     Open,
     Home,
     Film,
+    /// Two beamed eighth notes: a song.
+    Music,
     Search,
     FolderPlus,
     Chapters,
@@ -137,6 +139,17 @@ pub fn draw(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 }
             }
             p.add(Shape::convex_polygon(vec![at(0.44, 0.39), at(0.6, 0.5), at(0.44, 0.61)], color, Stroke::NONE));
+        }
+        Icon::Music => {
+            let (l, r) = (at(0.33, 0.7), at(0.71, 0.62));
+            for head in [l, r] {
+                p.add(eframe::egui::epaint::EllipseShape::filled(head, vec2(s * 0.12, s * 0.09), color));
+            }
+            let (lt, rt) = (at(0.44, 0.24), at(0.82, 0.16));
+            for (head, top) in [(l, lt), (r, rt)] {
+                p.line_segment([pos2(top.x, head.y - s * 0.02), top], stroke);
+            }
+            p.add(Shape::convex_polygon(vec![lt, rt, rt + vec2(0.0, s * 0.11), lt + vec2(0.0, s * 0.11)], color, Stroke::NONE));
         }
         Icon::Globe => {
             let r = s * 0.36;

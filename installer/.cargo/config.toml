@@ -1,0 +1,5 @@
+# Setup links the C runtime in, so it starts on a PC without the Visual C++
+# runtime (which it then installs for Vexel). Build from this folder
+# (build-setup.ps1 does) so cargo picks this up.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

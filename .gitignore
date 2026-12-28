@@ -2,3 +2,5 @@
 /vendor/libmpv/libmpv-2.dll
 
 /vendor/libmpv/libmpv.dll.a
+/installer/target
+/dist

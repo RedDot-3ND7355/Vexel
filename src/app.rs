@@ -184,7 +184,11 @@ impl VexelApp {
             window_title: String::new(),
             pending_open: file,
             ctx: cc.egui_ctx.clone(),
-            thumbs: Thumbs::new(&cc.egui_ctx),
+            thumbs: {
+                let mut t = Thumbs::new(&cc.egui_ctx);
+                t.set_folder_art(lib.settings.folder_art);
+                t
+            },
             scan: SharedScan::default(),
             lib,
             search: String::new(),
@@ -373,7 +377,7 @@ impl VexelApp {
         if self.s.width <= 0.0 || self.s.path.is_empty() {
             return;
         }
-        let (Some(out), Some(m)) = (library::thumb_path(&self.s.path, true), &self.mpv) else { return };
+        let (Some(out), Some(m)) = (library::thumb_path(&self.s.path, true, false), &self.mpv) else { return };
         if let Some(dir) = out.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

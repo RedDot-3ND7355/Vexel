@@ -1,5 +1,6 @@
-//! Library home: Continue Watching, recently played and the user's folders,
-//! as thumbnail cards on the same dark, glowing stage as the player.
+//! Library home: Continue Watching, recently played and the user's folders
+//! (their videos, and their music in its own section), as thumbnail cards on
+//! the same dark, glowing stage as the player.
 
 use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
@@ -35,6 +36,8 @@ struct CardInfo<'a> {
     progress: Option<f32>,
     resume_thumb: bool,
     removable: bool,
+    /// A square tile (a song's art) instead of 16:9.
+    square: bool,
 }
 
 enum CardAction {
@@ -84,13 +87,20 @@ impl VexelApp {
     }
 
     fn header(&mut self, ui: &mut Ui) {
-        let videos = self.scan.lock().unwrap().files.len();
+        let (videos, songs) = {
+            let s = self.scan.lock().unwrap();
+            let songs = s.files.iter().filter(|m| library::is_audio(std::path::Path::new(&m.path))).count();
+            (s.files.len() - songs, songs)
+        };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new("Your library").font(theme::bold(30.0)).color(TEXT));
                 let mut sub = Vec::new();
                 if videos > 0 {
-                    sub.push(format!("{videos} videos"));
+                    sub.push(format!("{videos} video{}", if videos == 1 { "" } else { "s" }));
+                }
+                if songs > 0 {
+                    sub.push(format!("{songs} song{}", if songs == 1 { "" } else { "s" }));
                 }
                 if !self.lib.folders.is_empty() {
                     sub.push(format!("{} folder{}", self.lib.folders.len(), if self.lib.folders.len() == 1 { "" } else { "s" }));
@@ -140,6 +150,7 @@ impl VexelApp {
                 progress: Some(e.progress()),
                 resume_thumb: true,
                 removable: true,
+                square: false,
             })
             .collect();
         self.card_rows(ui, &infos, w, cols);
@@ -165,6 +176,7 @@ impl VexelApp {
                 progress: (!e.finished && e.progress() > 0.01).then(|| e.progress()),
                 resume_thumb: false,
                 removable: true,
+                square: false,
             })
             .collect();
         self.card_rows(ui, &infos, w, cols);
@@ -178,7 +190,7 @@ impl VexelApp {
         };
         if self.lib.folders.is_empty() {
             Self::section_title(ui, "YOUR FOLDERS");
-            ui.label(egui::RichText::new("Add the folders where your movies and shows live — Vexel builds a thumbnail grid and keeps it up to date.").color(DIM));
+            ui.label(egui::RichText::new("Add the folders where your movies, shows and music live — Vexel builds a thumbnail grid and keeps it up to date.").color(DIM));
             ui.add_space(8.0);
             if pill(ui, Icon::FolderPlus, "Add folder", true).clicked() {
                 self.add_folder();
@@ -217,13 +229,44 @@ impl VexelApp {
         let q = self.search.trim().to_lowercase();
         let shown: Vec<&library::MediaFile> = files.iter().filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q) || m.folder.to_lowercase().contains(&q)).collect();
         if shown.is_empty() {
-            let msg = if busy { "Scanning…" } else if q.is_empty() { "No videos found in these folders yet." } else { "Nothing matches that search." };
+            let msg = if busy { "Scanning…" } else if q.is_empty() { "No videos or music found in these folders yet." } else { "Nothing matches that search." };
             ui.label(egui::RichText::new(msg).color(DIM));
             return;
         }
-        let w = 220.0;
-        let cols = columns(ui.available_width(), w);
-        let infos: Vec<CardInfo> = shown
+        let (mut songs, videos): (Vec<&library::MediaFile>, Vec<&library::MediaFile>) = shown.into_iter().partition(|m| library::is_audio(std::path::Path::new(&m.path)));
+        // Songs by folder (album), then in track order.
+        songs.sort_by(|a, b| a.folder.to_lowercase().cmp(&b.folder.to_lowercase()).then_with(|| library::natural_cmp(&a.name, &b.name)));
+        let both = !videos.is_empty() && !songs.is_empty();
+        if !videos.is_empty() {
+            if both {
+                Self::sub_title(ui, "VIDEOS", videos.len());
+            }
+            let infos = self.folder_cards(&videos, false);
+            let w = 220.0;
+            self.card_rows(ui, &infos, w, columns(ui.available_width(), w));
+        }
+        if !songs.is_empty() {
+            if both {
+                ui.add_space(18.0);
+                Self::sub_title(ui, "MUSIC", songs.len());
+            }
+            let infos = self.folder_cards(&songs, true);
+            let w = 170.0;
+            self.card_rows(ui, &infos, w, columns(ui.available_width(), w));
+        }
+    }
+
+    /// A heading inside Your Folders ("MUSIC  40").
+    fn sub_title(ui: &mut Ui, text: &str, n: usize) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(text).font(theme::bold(11.5)).color(MUTED).extra_letter_spacing(1.4));
+            ui.label(egui::RichText::new(n.to_string()).font(theme::font(11.5)).color(MUTED));
+        });
+        ui.add_space(8.0);
+    }
+
+    fn folder_cards<'a>(&self, files: &[&'a library::MediaFile], square: bool) -> Vec<CardInfo<'a>> {
+        files
             .iter()
             .map(|m| {
                 let watched = self.lib.get(&m.path);
@@ -240,16 +283,16 @@ impl VexelApp {
                     progress: watched.filter(|e| !e.finished && e.progress() > 0.01).map(|e| e.progress()),
                     resume_thumb: false,
                     removable: false,
+                    square,
                 }
             })
-            .collect();
-        self.card_rows(ui, &infos, w, cols);
+            .collect()
     }
 
     /// Lays cards out in rows; rows outside the viewport only reserve space (no drawing,
     /// no thumbnail work), so big folders stay fast.
     fn card_rows(&mut self, ui: &mut Ui, cards: &[CardInfo], w: f32, cols: usize) {
-        let h = w * 9.0 / 16.0 + 48.0;
+        let h = if cards.first().is_some_and(|c| c.square) { w } else { w * 9.0 / 16.0 } + 48.0;
         let mut action: Option<(String, CardAction)> = None;
         for row in cards.chunks(cols.max(1)) {
             let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -282,7 +325,8 @@ impl VexelApp {
     }
 
     fn card(&mut self, ui: &mut Ui, rect: Rect, c: &CardInfo) -> CardAction {
-        let thumb_rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width() * 9.0 / 16.0));
+        let want = if c.square { 1.0 } else { 16.0 / 9.0 };
+        let thumb_rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width() / want));
         let id = Id::unique(("vexel_card", c.section, c.path));
         let x_rect = Rect::from_center_size(thumb_rect.right_top() + vec2(-18.0, 18.0), Vec2::splat(26.0));
         let (resp, xr, hover) = card_hits(ui, rect, x_rect, id, c.removable);
@@ -290,11 +334,11 @@ impl VexelApp {
         let p = ui.painter();
         let radius = CornerRadius::same(12);
 
-        // Thumbnail (cover-cropped to 16:9) or a placeholder tile.
+        // Thumbnail (cover-cropped to 16:9, or square for a song) or a placeholder tile.
         match self.thumbs.get(c.path, c.resume_thumb) {
             Some(tex) => {
                 let [tw, th] = tex.resolution().map(|v| v as f32);
-                let (aspect, want) = (tw / th.max(1.0), 16.0 / 9.0);
+                let aspect = tw / th.max(1.0);
                 let uv = if aspect > want {
                     let k = want / aspect;
                     Rect::from_min_max(pos2((1.0 - k) / 2.0, 0.0), pos2((1.0 + k) / 2.0, 1.0))
@@ -307,7 +351,8 @@ impl VexelApp {
             None => {
                 p.rect_filled(thumb_rect, radius, Color32::from_rgb(16, 18, 30));
                 theme::glow(p, thumb_rect.center(), thumb_rect.width() * 0.45, VIOLET, 0.35);
-                icons::draw(p, Rect::from_center_size(thumb_rect.center(), Vec2::splat(thumb_rect.height() * 0.32)), Icon::Film, MUTED);
+                let icon = if library::is_audio(std::path::Path::new(c.path)) { Icon::Music } else { Icon::Film };
+                icons::draw(p, Rect::from_center_size(thumb_rect.center(), Vec2::splat(thumb_rect.height() * 0.32)), icon, MUTED);
             }
         }
         // Hover: violet edge, play disc; progress line along the bottom.
@@ -418,7 +463,7 @@ fn search_box(ui: &mut Ui, text: &mut String) {
     p.rect_stroke(rect, CornerRadius::same(17), theme::hairline(), StrokeKind::Inside);
     icons::draw(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)), Icon::Search, DIM);
     let edit = Rect::from_min_max(pos2(rect.left() + 34.0, rect.top() + 4.0), pos2(rect.right() - 12.0, rect.bottom() - 4.0));
-    ui.put(edit, egui::TextEdit::singleline(text).hint_text("Search your videos").frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER));
+    ui.put(edit, egui::TextEdit::singleline(text).hint_text("Search your library").frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER));
 }
 
 #[cfg(test)]

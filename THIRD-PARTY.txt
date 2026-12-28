@@ -1,0 +1,10 @@
+Vexel bundles libmpv-2.dll, a build of mpv (https://mpv.io/) with FFmpeg (https://ffmpeg.org/).
+
+- mpv is licensed under GPL-2.0-or-later (parts LGPL-2.1-or-later).
+  Source code: https://github.com/mpv-player/mpv
+- FFmpeg is licensed under GPL/LGPL depending on build configuration.
+  Source code: https://ffmpeg.org/download.html
+- The Windows build of libmpv comes from mpv-winbuild:
+  https://github.com/zhongfly/mpv-winbuild (build scripts and sources)
+
+Vexel itself is GPL-2.0-or-later (see LICENSE). Source: https://github.com/RedDot-3ND7355/Vexel

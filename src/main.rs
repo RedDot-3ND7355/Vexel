@@ -36,7 +36,10 @@ fn main() -> eframe::Result {
     }
     // Release builds own the vexel:// link type (debug builds would steal it from them).
     #[cfg(not(debug_assertions))]
-    protocol::register();
+    {
+        protocol::register();
+        protocol::sync_installed_version();
+    }
     let icon = egui::IconData { rgba: icon_art::icon_rgba(64), width: 64, height: 64 };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Vexel")

@@ -1,0 +1,32 @@
+[package]
+name = "vexel-setup"
+version = "1.2.1"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Vexel Setup"
+publish = false
+
+# Its own workspace: setup is built on its own, after Vexel (build-setup.ps1).
+[workspace]
+
+[[bin]]
+name = "VexelSetup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow"] }
+flate2 = "1"
+rfd = "0.15.4"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls"] }
+winreg = "0.56.0"
+
+[build-dependencies]
+embed-resource = "3.0.12"
+flate2 = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
