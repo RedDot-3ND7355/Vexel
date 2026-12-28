@@ -481,11 +481,13 @@ mod tests {
             ..Default::default()
         };
         let mut out = (false, false, false, 0.0);
-        let _ = ctx.run_ui(input, |ui| {
+        let mut frame = ctx.run_ui(input, |ui| {
             let (resp, xr, hover) = card_hits(ui, rect, x_rect, Id::unique("test_card"), true);
             let xr = xr.unwrap();
             out = (resp.clicked(), xr.hovered(), xr.clicked(), hover);
         });
+        // No renderer here: egui 0.38 asserts that texture updates are handled.
+        frame.textures_delta.clear();
         out
     }
 
